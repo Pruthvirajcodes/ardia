@@ -100,4 +100,23 @@ class WebViewPageFailedVisitTest {
         page.historyUpdated(webView, "https://example.com/", true)
         assertEquals(1, visited.size)
     }
+
+    @Test
+    fun aReloadThatFailsOnAPageAlreadyVisitedAddsNoVisitWhenItLoadsAgain() = runTest(UnconfinedTestDispatcher()) {
+        val visited = visits(backgroundScope)
+        page.load("https://example.com/")
+        webView.shownUrl = "https://example.com/"
+        page.pageStarted(webView, "https://example.com/")
+        page.historyUpdated(webView, "https://example.com/", false)
+        page.pageFinished(webView, "https://example.com/")
+        assertEquals(1, visited.size)
+
+        page.reload()
+        failToLoad("https://example.com/")
+        page.reload()
+        page.pageStarted(webView, "https://example.com/")
+        page.historyUpdated(webView, "https://example.com/", true)
+        page.pageFinished(webView, "https://example.com/")
+        assertEquals(1, visited.size)
+    }
 }

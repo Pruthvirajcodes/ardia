@@ -829,7 +829,12 @@ internal class WebViewPage(
         lastCommitAt = now
         update { it.copy(url = url, canGoBack = web.canGoBack(), canGoForward = web.canGoForward()) }
         if (!ErrorPages.takesFromPage(failedUrl)) {
-            unvisited = url to (kind ?: unvisited?.second ?: VisitKind.Link)
+            val reloaded = previous != null && BrowserUrl.withoutFragment(previous) == BrowserUrl.withoutFragment(url)
+            unvisited = when {
+                kind != null -> url to kind
+                reloaded -> unvisited
+                else -> url to VisitKind.Link
+            }
             return
         }
         val retried = unvisited?.takeIf { BrowserUrl.withoutFragment(it.first) == BrowserUrl.withoutFragment(url) }?.second
