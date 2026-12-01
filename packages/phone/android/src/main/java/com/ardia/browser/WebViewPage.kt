@@ -105,6 +105,7 @@ internal class WebViewPage(
         }
     }
     private var pendingVisit: VisitKind? = null
+    private var unvisited: Pair<String, VisitKind>? = null
     private var lastCommitAt = Long.MIN_VALUE / 2
     private var lastCommittedUrl: String? = null
     private var failedUrl: String? = null
@@ -827,16 +828,22 @@ internal class WebViewPage(
         val sinceLastCommit = now - lastCommitAt
         lastCommitAt = now
         update { it.copy(url = url, canGoBack = web.canGoBack(), canGoForward = web.canGoForward()) }
-        if (isReload) return
+        if (!ErrorPages.takesFromPage(failedUrl)) {
+            unvisited = url to (kind ?: unvisited?.second ?: VisitKind.Link)
+            return
+        }
+        val retried = unvisited?.takeIf { BrowserUrl.withoutFragment(it.first) == BrowserUrl.withoutFragment(url) }?.second
+        unvisited = null
+        if (isReload && retried == null) return
         val visit = when {
             kind != null -> kind
+            retried != null -> retried
             previous != null && BrowserUrl.withoutFragment(previous) == BrowserUrl.withoutFragment(url) -> null
             previous != null && sinceLastCommit < CLIENT_REDIRECT_WINDOW_MILLIS -> VisitKind.Redirect
             else -> VisitKind.Link
         }
         if (visit == null) return
-        val title = if (ErrorPages.takesFromPage(failedUrl)) cleanTitle(web.title, url) else mutableState.value.title
-        mutableEvents.tryEmit(PageEvent.Visited(url, title, visit))
+        mutableEvents.tryEmit(PageEvent.Visited(url, cleanTitle(web.title, url), visit))
     }
 
     internal fun rendererNavigationKind(hasGesture: Boolean): VisitKind = when {
