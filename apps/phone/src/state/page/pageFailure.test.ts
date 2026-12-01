@@ -77,3 +77,17 @@ test("Back from a failed page takes the failure screen down even when the load w
   retry = holdFailure(retry, null, false, "https://down.example/");
   assert.equal(retry.shown, timedOut);
 });
+
+test("a failure screen taken down with no load reported is counted, and one that saw its reload is not", () => {
+  const timedOut = { kind: "network" as const, reason: "timedOut" as const, title: "This Webpage Couldn’t Load", message: "" };
+  let unstuck = 0;
+  const report = failureWatch(() => {}, () => (unstuck += 1));
+  report(timedOut, false, "https://down.example/");
+  report(null, false, "https://down.example/");
+  report(null, false, "https://example.com/");
+  assert.equal(unstuck, 1);
+  report(timedOut, false, "https://down.example/");
+  report(null, true, "https://down.example/");
+  report(null, false, "https://down.example/");
+  assert.equal(unstuck, 1);
+});

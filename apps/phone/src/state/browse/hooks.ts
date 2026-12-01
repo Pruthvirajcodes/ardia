@@ -2,6 +2,9 @@ import { shownPageTone, usePages, type PageState, type PageTone } from "../pages
 import { failureWatch, type PageFailure } from "../page/pageFailure";
 import { usePullBar } from "./deckPull";
 import { useBrowse } from "./store";
+import { currentTabs } from "../tabs/store";
+import { isPrivateTab } from "../tabs/tabsState";
+import { countUsage } from "../telemetry/telemetry";
 
 export const useDeckOwnsBar = () => usePullBar((s) => s.deckOwns);
 
@@ -33,7 +36,9 @@ export const useOpeningCover = () => useBrowse((s) => s.openingCover);
 export const useLeavingTab = () => useBrowse((s) => s.leaving);
 
 export function watchPageFailure(id: string, show: (failure: PageFailure | null) => void): () => void {
-  const report = failureWatch(show);
+  const report = failureWatch(show, () => {
+    if (!isPrivateTab(currentTabs(), id)) countUsage("failure_screens_unstuck");
+  });
   const read = (state: ReturnType<typeof usePages.getState>) => {
     const now = state.navigation[id] ?? null;
     report(now?.failure ?? null, now?.isLoading ?? false, now?.url ?? null);

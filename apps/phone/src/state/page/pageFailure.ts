@@ -22,11 +22,13 @@ export function holdFailure(hold: FailureHold, failure: PageFailure | null, isLo
   return hold.sawLoad || url !== hold.url ? NO_FAILURE : hold;
 }
 
-export function failureWatch(show: (failure: PageFailure | null) => void): (failure: PageFailure | null, isLoading: boolean, url?: string | null) => void {
+export function failureWatch(show: (failure: PageFailure | null) => void, unstuck: () => void = () => {}): (failure: PageFailure | null, isLoading: boolean, url?: string | null) => void {
   let hold = NO_FAILURE;
   let told: PageFailure | null | undefined;
   return (failure, isLoading, url = null) => {
+    const unseen = hold.shown !== null && !hold.sawLoad && !failure && !isLoading;
     hold = holdFailure(hold, failure, isLoading, url);
+    if (unseen && hold === NO_FAILURE) unstuck();
     if (hold.shown === told) return;
     told = hold.shown;
     show(told);
