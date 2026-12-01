@@ -164,6 +164,7 @@ internal class WebViewPage(
         val url = mutableState.value.url
         val pending = pendingUrl
         pendingUrl = null
+        failedUrl = null
         when {
             popup != null -> {
                 pendingVisit = VisitKind.Link
@@ -831,8 +832,8 @@ internal class WebViewPage(
         if (!ErrorPages.takesFromPage(failedUrl)) {
             val reloaded = previous != null && BrowserUrl.withoutFragment(previous) == BrowserUrl.withoutFragment(url)
             unvisited = when {
-                kind != null -> url to kind
-                reloaded -> unvisited
+                kind != null && kind != VisitKind.Restored -> url to kind
+                reloaded || kind == VisitKind.Restored -> unvisited
                 else -> url to VisitKind.Link
             }
             return
@@ -841,8 +842,8 @@ internal class WebViewPage(
         unvisited = null
         if (isReload && retried == null) return
         val visit = when {
-            kind != null -> kind
             retried != null -> retried
+            kind != null -> kind
             previous != null && BrowserUrl.withoutFragment(previous) == BrowserUrl.withoutFragment(url) -> null
             previous != null && sinceLastCommit < CLIENT_REDIRECT_WINDOW_MILLIS -> VisitKind.Redirect
             else -> VisitKind.Link
