@@ -1,4 +1,5 @@
 import { shownPageTone, usePages, type PageState, type PageTone } from "../pages/store";
+import { failureWatch, type PageFailure } from "../page/pageFailure";
 import { usePullBar } from "./deckPull";
 import { useBrowse } from "./store";
 
@@ -30,6 +31,16 @@ export const useArrivalCover = () => useBrowse((s) => s.arrivalCover);
 export const useOpeningCover = () => useBrowse((s) => s.openingCover);
 
 export const useLeavingTab = () => useBrowse((s) => s.leaving);
+
+export function watchPageFailure(id: string, show: (failure: PageFailure | null) => void): () => void {
+  const report = failureWatch(show);
+  const read = (state: ReturnType<typeof usePages.getState>) => {
+    const now = state.navigation[id] ?? null;
+    report(now?.failure ?? null, now?.isLoading ?? false, now?.url ?? null);
+  };
+  read(usePages.getState());
+  return usePages.subscribe(read);
+}
 
 export function watchPageLoad(id: string, show: (progress: number, isLoading: boolean) => void): () => void {
   const read = () => usePages.getState().navigation[id] ?? null;
