@@ -3,6 +3,7 @@ import { addLinkListener, initialLink, type SystemLink } from "../../platform/li
 import { forgetTabFromAnotherApp, openPage, openPageFromAnotherApp, openSpaces, openTab, reopenArchived, searchFor, showDeck, useBrowse } from "../browse/store";
 import { readPreferences, writePreference } from "../store/browserDatabase";
 import { browserDatabase } from "../store/database";
+import { closeLibrary } from "../library/store";
 import { useOnboarding } from "../onboarding/store";
 import { closeFind, closePageMenu, closeReader } from "../page/actions";
 import { settled } from "../pages/store";
@@ -26,6 +27,7 @@ const CLOSE: Record<Cover, () => void> = {
   voice: closeVoiceSearch,
   sheet: () => useBrowse.setState({ sheet: null }),
   settings: closeSettings,
+  library: closeLibrary,
   pageMenu: closePageMenu,
   reader: closeReader,
   find: closeFind,

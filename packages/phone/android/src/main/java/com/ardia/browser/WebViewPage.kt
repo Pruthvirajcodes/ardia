@@ -105,6 +105,7 @@ internal class WebViewPage(
         }
     }
     private var pendingVisit: VisitKind? = null
+    private var unvisited: Pair<String, VisitKind>? = null
     private var lastCommitAt = Long.MIN_VALUE / 2
     private var lastCommittedUrl: String? = null
     private var failedUrl: String? = null
@@ -163,6 +164,7 @@ internal class WebViewPage(
         val url = mutableState.value.url
         val pending = pendingUrl
         pendingUrl = null
+        failedUrl = null
         when {
             popup != null -> {
                 pendingVisit = VisitKind.Link
@@ -827,16 +829,27 @@ internal class WebViewPage(
         val sinceLastCommit = now - lastCommitAt
         lastCommitAt = now
         update { it.copy(url = url, canGoBack = web.canGoBack(), canGoForward = web.canGoForward()) }
-        if (isReload) return
+        if (!ErrorPages.takesFromPage(failedUrl)) {
+            val reloaded = previous != null && BrowserUrl.withoutFragment(previous) == BrowserUrl.withoutFragment(url)
+            unvisited = when {
+                kind != null && kind != VisitKind.Restored -> url to kind
+                reloaded || kind == VisitKind.Restored -> unvisited
+                else -> url to VisitKind.Link
+            }
+            return
+        }
+        val retried = unvisited?.takeIf { BrowserUrl.withoutFragment(it.first) == BrowserUrl.withoutFragment(url) }?.second
+        unvisited = null
+        if (isReload && retried == null) return
         val visit = when {
+            retried != null -> retried
             kind != null -> kind
             previous != null && BrowserUrl.withoutFragment(previous) == BrowserUrl.withoutFragment(url) -> null
             previous != null && sinceLastCommit < CLIENT_REDIRECT_WINDOW_MILLIS -> VisitKind.Redirect
             else -> VisitKind.Link
         }
         if (visit == null) return
-        val title = if (ErrorPages.takesFromPage(failedUrl)) cleanTitle(web.title, url) else mutableState.value.title
-        mutableEvents.tryEmit(PageEvent.Visited(url, title, visit))
+        mutableEvents.tryEmit(PageEvent.Visited(url, cleanTitle(web.title, url), visit))
     }
 
     internal fun rendererNavigationKind(hasGesture: Boolean): VisitKind = when {
@@ -1015,7 +1028,7 @@ internal class WebViewPage(
         val pageMade = isBlob || isData
         val fallbackName = engine.appContext.getString(R.string.download_fallback_name)
         val linkName = if (!pageMade && mimeType == null && contentDisposition == null) DownloadRules.linkName(url, null, null) { null } else null
-        val guessedName = (knownName?.takeIf { it.isNotBlank() } ?: if (isData) fallbackName else linkName ?: URLUtil.guessFileName(url, contentDisposition, mimeType))
+        val guessedName = (knownName?.takeIf { it.isNotBlank() } ?: if (isData) fallbackName else linkName ?: DownloadRules.servedName(contentDisposition) { URLUtil.guessFileName(url, contentDisposition, mimeType) })
             .replace('/', '-')
             .replace(':', '-')
             .trim()
