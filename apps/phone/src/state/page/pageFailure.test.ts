@@ -91,3 +91,14 @@ test("a failure screen taken down with no load reported is counted, and one that
   report(null, false, "https://down.example/");
   assert.equal(unstuck, 1);
 });
+
+test("a tab closed while its failure shows takes the screen down without counting, since nothing says whose page it was", () => {
+  const timedOut = { kind: "network" as const, reason: "timedOut" as const, title: "This Webpage Couldn’t Load", message: "" };
+  let unstuck = 0;
+  const shown: unknown[] = [];
+  const report = failureWatch((failure) => shown.push(failure), () => (unstuck += 1));
+  report(timedOut, false, "https://down.example/");
+  report(null, false, null, false);
+  assert.deepEqual(shown, [timedOut, null]);
+  assert.equal(unstuck, 0);
+});

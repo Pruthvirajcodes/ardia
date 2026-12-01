@@ -41,7 +41,7 @@ export function watchPageFailure(id: string, show: (failure: PageFailure | null)
   });
   const read = (state: ReturnType<typeof usePages.getState>) => {
     const now = state.navigation[id] ?? null;
-    report(now?.failure ?? null, now?.isLoading ?? false, now?.url ?? null);
+    report(now?.failure ?? null, now?.isLoading ?? false, now?.url ?? null, now !== null);
   };
   read(usePages.getState());
   return usePages.subscribe(read);
