@@ -1032,7 +1032,8 @@ internal class WebViewPage(
             }
             return
         }
-        val retried = unvisited?.takeIf { BrowserUrl.withoutFragment(it.first) == BrowserUrl.withoutFragment(url) }?.second
+        val moved = previous == null || BrowserUrl.withoutFragment(previous) != BrowserUrl.withoutFragment(url)
+        val retried = unvisited?.takeIf { (isReload && moved) || BrowserUrl.withoutFragment(it.first) == BrowserUrl.withoutFragment(url) }?.second
         unvisited = null
         if (isReload && retried == null) return
         val visit = when {
