@@ -1025,9 +1025,11 @@ internal class WebViewPage(
         update { it.copy(url = url, canGoBack = web.canGoBack(), canGoForward = web.canGoForward()) }
         if (!ErrorPages.takesFromPage(failedUrl)) {
             val reloaded = previous != null && BrowserUrl.withoutFragment(previous) == BrowserUrl.withoutFragment(url)
+            val held = unvisited
             unvisited = when {
                 kind != null && kind != VisitKind.Restored -> url to kind
-                reloaded || kind == VisitKind.Restored -> unvisited
+                reloaded || kind == VisitKind.Restored -> held
+                isReload && held != null -> url to held.second
                 else -> url to VisitKind.Link
             }
             return

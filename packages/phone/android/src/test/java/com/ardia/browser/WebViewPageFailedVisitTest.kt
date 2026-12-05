@@ -116,6 +116,28 @@ class WebViewPageFailedVisitTest {
     }
 
     @Test
+    fun aTryAgainSentToAnotherAddressThatAlsoFailsKeepsHowThePageWasFirstReached() = runTest(UnconfinedTestDispatcher()) {
+        val visited = visits(backgroundScope)
+        page.load("https://example.com/")
+        failToLoad("https://example.com/")
+
+        page.reload()
+        page.pageStarted(webView, "https://www.example.com/")
+        page.failed(webView, "https://www.example.com/", NetworkFailure.HostNotFound)
+        webView.shownUrl = "https://www.example.com/"
+        page.pageStarted(webView, "https://www.example.com/")
+        page.historyUpdated(webView, "https://www.example.com/", true)
+        page.pageFinished(webView, "https://www.example.com/")
+        assertEquals(emptyList<Pair<String, VisitKind>>(), visited)
+
+        page.reload()
+        page.pageStarted(webView, "https://www.example.com/")
+        page.historyUpdated(webView, "https://www.example.com/", true)
+        page.pageFinished(webView, "https://www.example.com/")
+        assertEquals(listOf("https://www.example.com/" to VisitKind.Typed), visited)
+    }
+
+    @Test
     fun aReloadThatFailsOnAPageAlreadyVisitedAddsNoVisitWhenItLoadsAgain() = runTest(UnconfinedTestDispatcher()) {
         val visited = visits(backgroundScope)
         page.load("https://example.com/")
