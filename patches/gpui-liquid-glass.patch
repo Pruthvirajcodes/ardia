@@ -11523,7 +11523,7 @@ index 4c810f86b3248f44b937ec6f63b828f24a39d139..5c68c5b20d588f764892cca4531f3317
                              model.pinned[index] = true;
                          }
 diff --git a/third_party/gpui/gpui/src/scene.rs b/third_party/gpui/gpui/src/scene.rs
-index cccc92489295ac175a66fe1c70d728a43e973f49..ff7539436985f5b49aa3e3eb00883b2f9e77ce71 100644
+index cccc92489295ac175a66fe1c70d728a43e973f49..7a750d5b2f98d0b1e14cb78b265462af71ac2cce 100644
 --- a/third_party/gpui/gpui/src/scene.rs
 +++ b/third_party/gpui/gpui/src/scene.rs
 @@ -6,14 +6,25 @@ use serde::{Deserialize, Serialize};
@@ -12462,7 +12462,31 @@ index cccc92489295ac175a66fe1c70d728a43e973f49..ff7539436985f5b49aa3e3eb00883b2f
  }
  
  impl From<Shadow> for Primitive {
-@@ -1099,6 +1726,7 @@ pub(crate) struct SpriteAnimation {
+@@ -930,6 +1557,23 @@ pub enum BorderStyle {
+     Solid = 0,
+     /// A dashed border.
+     Dashed = 1,
++    #[allow(missing_docs)]
++    Continuous = 2,
++}
++
++impl BorderStyle {
++    #[allow(missing_docs)]
++    pub const CONTINUOUS_EXTENT: f32 = if cfg!(target_vendor = "apple") {
++        1.528
++    } else {
++        1.
++    };
++    #[allow(missing_docs)]
++    pub const CONTINUOUS_EXPONENT: f32 = if cfg!(target_vendor = "apple") {
++        3.25
++    } else {
++        2.
++    };
+ }
+ 
+ /// A data type representing a 2 dimensional transformation that can be applied to an element.
+@@ -1099,6 +1743,7 @@ pub(crate) struct SpriteAnimation {
      transformation: TimedTransformation,
      center: Point<Pixels>,
      scale_factor: f32,
@@ -12470,7 +12494,7 @@ index cccc92489295ac175a66fe1c70d728a43e973f49..ff7539436985f5b49aa3e3eb00883b2f
      base_color: Hsla,
      sprite_index: usize,
  }
-@@ -1113,6 +1741,7 @@ impl SpriteAnimation {
+@@ -1113,6 +1758,7 @@ impl SpriteAnimation {
              transformation,
              center,
              scale_factor,
@@ -12478,7 +12502,7 @@ index cccc92489295ac175a66fe1c70d728a43e973f49..ff7539436985f5b49aa3e3eb00883b2f
              base_color: Hsla::default(),
              sprite_index: usize::MAX,
          }
-@@ -1181,10 +1810,6 @@ impl From<PaintSurface> for Primitive {
+@@ -1181,10 +1827,6 @@ impl From<PaintSurface> for Primitive {
  }
  
  /// Where a platform view shows through the scene.
@@ -12489,7 +12513,7 @@ index cccc92489295ac175a66fe1c70d728a43e973f49..ff7539436985f5b49aa3e3eb00883b2f
  #[derive(Clone, Copy, Debug)]
  pub struct PaintNativeView {
      /// The view's position among the scene's other primitives.
-@@ -1193,13 +1818,90 @@ pub struct PaintNativeView {
+@@ -1193,13 +1835,90 @@ pub struct PaintNativeView {
      pub id: NativeViewId,
      /// The hitbox that decides whether a mouse position reaches the view.
      pub hitbox_id: HitboxId,
@@ -12581,7 +12605,7 @@ index cccc92489295ac175a66fe1c70d728a43e973f49..ff7539436985f5b49aa3e3eb00883b2f
  }
  
  impl From<PaintNativeView> for Primitive {
-@@ -1208,6 +1910,88 @@ impl From<PaintNativeView> for Primitive {
+@@ -1208,6 +1927,88 @@ impl From<PaintNativeView> for Primitive {
      }
  }
  
@@ -12670,7 +12694,7 @@ index cccc92489295ac175a66fe1c70d728a43e973f49..ff7539436985f5b49aa3e3eb00883b2f
  #[derive(Clone, Copy, Debug, PartialEq)]
  #[repr(C)]
  #[expect(missing_docs)]
-@@ -1253,6 +2037,7 @@ pub struct PaintedPath {
+@@ -1253,6 +2054,7 @@ pub struct PaintedPath {
      order: DrawOrder,
      bounds: Bounds<ScaledPixels>,
      tiles: Rc<PathTiles>,
@@ -12678,7 +12702,7 @@ index cccc92489295ac175a66fe1c70d728a43e973f49..ff7539436985f5b49aa3e3eb00883b2f
      paint: PathPaint,
  }
  
-@@ -1265,7 +2050,25 @@ impl PaintedPath {
+@@ -1265,7 +2067,25 @@ impl PaintedPath {
          content_mask: ContentMask<Pixels>,
          color: Background,
      ) -> Self {
@@ -12705,7 +12729,7 @@ index cccc92489295ac175a66fe1c70d728a43e973f49..ff7539436985f5b49aa3e3eb00883b2f
          let mut tiles = path.bin(scale_factor);
          tiles.retain_visible(content_mask.bounds);
          let paint = PathPaint {
-@@ -1279,6 +2082,7 @@ impl PaintedPath {
+@@ -1279,6 +2099,7 @@ impl PaintedPath {
              order: 0,
              bounds: tiles.painted_bounds(),
              tiles: Rc::new(tiles),
@@ -12713,7 +12737,7 @@ index cccc92489295ac175a66fe1c70d728a43e973f49..ff7539436985f5b49aa3e3eb00883b2f
              paint,
          }
      }
-@@ -1287,6 +2091,26 @@ impl PaintedPath {
+@@ -1287,6 +2108,26 @@ impl PaintedPath {
          self.tiles.tiles().len()
      }
  
@@ -12740,7 +12764,7 @@ index cccc92489295ac175a66fe1c70d728a43e973f49..ff7539436985f5b49aa3e3eb00883b2f
      pub fn append_to(
          &self,
          paints: &mut Vec<PathPaint>,
-@@ -1353,14 +2177,13 @@ mod tests {
+@@ -1353,14 +2194,13 @@ mod tests {
          let mut scene = Scene::default();
          scene.push_layer();
          scene.insert_primitive(quad(0.));
@@ -12762,7 +12786,7 @@ index cccc92489295ac175a66fe1c70d728a43e973f49..ff7539436985f5b49aa3e3eb00883b2f
          scene.insert_primitive(quad(0.));
          // A quad beside the view shares nothing with it, so it isn't held back.
          scene.insert_primitive(quad(20.));
-@@ -1373,13 +2196,14 @@ mod tests {
+@@ -1373,13 +2213,14 @@ mod tests {
  
      #[test]
      fn a_native_view_painted_twice_is_kept_where_it_was_painted_first() {
@@ -12784,7 +12808,7 @@ index cccc92489295ac175a66fe1c70d728a43e973f49..ff7539436985f5b49aa3e3eb00883b2f
          };
          let first_hitbox = HitboxId::placeholder();
          let second_hitbox = first_hitbox.next();
-@@ -1427,6 +2251,199 @@ mod tests {
+@@ -1427,6 +2268,199 @@ mod tests {
          assert_eq!(batch_labels(&mut scene), ["underlines (1)", "quads (1)"]);
      }
  
@@ -12984,7 +13008,7 @@ index cccc92489295ac175a66fe1c70d728a43e973f49..ff7539436985f5b49aa3e3eb00883b2f
      #[test]
      fn nested_layers_are_drawn_above_their_parents() {
          // A layer has one draw order, so what it paints after a nested layer
-@@ -1472,4 +2489,113 @@ mod tests {
+@@ -1472,4 +2506,113 @@ mod tests {
          scene.pop_layer();
          assert_eq!(batch_labels(&mut scene), ["underlines (1)", "quads (1)"]);
      }
@@ -19762,10 +19786,23 @@ index 323c79e004fef41ffce959ac67eee2600ab50d39..cf29a3288e97c0c9433a941cb7f8e7de
              grid_cols: None,
              grid_location: None,
 diff --git a/third_party/gpui/gpui/src/styled.rs b/third_party/gpui/gpui/src/styled.rs
-index aa77a20a44750221ee06e7cabdb6972779bf9356..5dcbc6aa052c4fb4f770b6f32f9da0343ebe5ce3 100644
+index aa77a20a44750221ee06e7cabdb6972779bf9356..aa7b1c1ed6ff7faff7b0dba5e598e40648008d42 100644
 --- a/third_party/gpui/gpui/src/styled.rs
 +++ b/third_party/gpui/gpui/src/styled.rs
-@@ -748,6 +748,50 @@ pub trait Styled: Sized {
+@@ -496,6 +496,12 @@ pub trait Styled: Sized {
+         self
+     }
+ 
++    #[allow(missing_docs)]
++    fn continuous_corners(mut self) -> Self {
++        self.style().border_style = Some(BorderStyle::Continuous);
++        self
++    }
++
+     /// Sets the border style of the element.
+     fn border_dashed(mut self) -> Self {
+         self.style().border_style = Some(BorderStyle::Dashed);
+@@ -748,6 +754,50 @@ pub trait Styled: Sized {
          self
      }
  
@@ -23175,7 +23212,7 @@ index 0000000000000000000000000000000000000000..905abe48201d125e1a75adb00b25ccc3
 +    );
 +}
 diff --git a/third_party/gpui/gpui/src/window.rs b/third_party/gpui/gpui/src/window.rs
-index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db500c9068d 100644
+index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..26e909b0d47202b3284afa5ceab61b7470a45247 100644
 --- a/third_party/gpui/gpui/src/window.rs
 +++ b/third_party/gpui/gpui/src/window.rs
 @@ -8,28 +8,30 @@ use crate::subscription::SingleSubscriberSet;
@@ -25946,7 +25983,27 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
              });
          }
      }
-@@ -5165,7 +6665,12 @@ impl Window {
+@@ -5142,15 +6642,17 @@ impl Window {
+         let opacity = self.element_opacity();
+         let snapped_bounds = self.snap_bounds(quad.bounds);
+         let snapped_border_widths = self.snap_border_widths(quad.border_widths);
++        let (corner_radii, border_style) =
++            continuous_corners(quad.bounds.size, quad.corner_radii, quad.border_style);
+         let quad = Quad {
+             order: 0,
+             bounds: snapped_bounds,
+             content_mask: self.snapped_content_mask(),
+             background: quad.background.opacity(opacity),
+             border_color: quad.border_color.opacity(opacity),
+-            corner_radii: quad.corner_radii.scale(self.scale_factor()),
++            corner_radii: corner_radii.scale(self.scale_factor()),
+             border_widths: snapped_border_widths,
+-            border_style: quad.border_style,
++            border_style,
+         };
+         self.insert_quad(quad);
+     }
+@@ -5165,7 +6667,12 @@ impl Window {
  
          let is_rectangle =
              quad.border_widths == Edges::default() && quad.corner_radii == Corners::default();
@@ -25960,7 +26017,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
              self.next_frame.scene.insert_primitive(quad);
              return;
          }
-@@ -5252,7 +6757,22 @@ impl Window {
+@@ -5252,7 +6759,22 @@ impl Window {
          self.invalidator.debug_assert_paint();
  
          let scale_factor = self.scale_factor();
@@ -25984,7 +26041,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
          let opacity = self.element_opacity();
          let color: Background = color.into();
          self.next_frame.scene.insert_primitive(PaintedPath::new(
-@@ -5590,20 +7110,19 @@ impl Window {
+@@ -5590,20 +7112,19 @@ impl Window {
              return Ok(());
          }
  
@@ -26013,7 +26070,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
                  )))
              })?
              .expect("Callback above only returns Some");
-@@ -5658,14 +7177,122 @@ impl Window {
+@@ -5658,14 +7179,122 @@ impl Window {
  
          self.next_frame.scene.insert_primitive(PolychromeSprite {
              order: 0,
@@ -26144,7 +26201,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
          Ok(())
      }
  
-@@ -5694,13 +7321,13 @@ impl Window {
+@@ -5694,13 +7323,13 @@ impl Window {
  
      /// Removes an image from the sprite atlas.
      pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
@@ -26162,7 +26219,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
          }
  
          Ok(())
-@@ -5709,15 +7336,11 @@ impl Window {
+@@ -5709,15 +7338,11 @@ impl Window {
      /// Returns whether every frame of an image is present in the sprite atlas.
      #[cfg(any(test, feature = "test-support"))]
      pub fn has_image_atlas_entry(&self, data: &RenderImage) -> bool {
@@ -26181,7 +26238,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
              })
      }
  
-@@ -5737,7 +7360,7 @@ impl Window {
+@@ -5737,7 +7362,7 @@ impl Window {
  
          cx.layout_id_buffer.clear();
          cx.layout_id_buffer.extend(children);
@@ -26190,7 +26247,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
          let scale_factor = self.scale_factor();
  
          let scope = self.element_id_stack.hash();
-@@ -5828,7 +7451,7 @@ impl Window {
+@@ -5828,7 +7453,7 @@ impl Window {
      {
          self.invalidator.debug_assert_prepaint();
  
@@ -26199,7 +26256,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
          let scale_factor = self.scale_factor();
          let scope = self.element_id_stack.hash();
          self.layout_engine.as_mut().unwrap().request_keyed_measure(
-@@ -5899,7 +7522,7 @@ impl Window {
+@@ -5899,7 +7524,7 @@ impl Window {
      pub fn insert_hitbox(&mut self, bounds: Bounds<Pixels>, behavior: HitboxBehavior) -> Hitbox {
          self.invalidator.debug_assert_prepaint();
  
@@ -26208,7 +26265,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
          let id = self.next_hitbox_id;
          self.next_hitbox_id = self.next_hitbox_id.next();
          let hitbox = Hitbox {
-@@ -5907,11 +7530,63 @@ impl Window {
+@@ -5907,11 +7532,63 @@ impl Window {
              bounds,
              content_mask,
              behavior,
@@ -26272,7 +26329,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
      /// Set a hitbox which will act as a control area of the platform window.
      ///
      /// This method should only be called as part of the paint phase of element drawing.
-@@ -6220,7 +7895,8 @@ impl Window {
+@@ -6220,7 +7897,8 @@ impl Window {
      pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
          #[cfg(feature = "profiler")]
          self.window_profiler.begin_input(event.kind_name());
@@ -26282,7 +26339,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
          // Track input modality for focus-visible styling and hover suppression.
          // Hover is suppressed during keyboard modality so that keyboard navigation
          // doesn't show hover highlights on the item under the mouse cursor.
-@@ -6301,6 +7977,18 @@ impl Window {
+@@ -6301,6 +7979,18 @@ impl Window {
                          modifiers: Modifiers::default(),
                      })
                  }
@@ -26301,7 +26358,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
                  FileDropEvent::Pending { position } => {
                      self.mouse_position = position;
                      PlatformInput::MouseMove(MouseMoveEvent {
-@@ -6356,8 +8044,14 @@ impl Window {
+@@ -6356,8 +8046,14 @@ impl Window {
          };
  
          if let Some(any_mouse_event) = event.mouse_event() {
@@ -26316,7 +26373,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
              self.dispatch_key_event(any_key_event, cx);
          } else if let Some(touch_event) = event.touch_event() {
              self.dispatch_touch_event(touch_event, cx);
-@@ -6378,9 +8072,13 @@ impl Window {
+@@ -6378,9 +8074,13 @@ impl Window {
          // is the last chance for drag listeners to see the pointer leave and reset their state.
          self.promote_external_drag_to_platform(&event, cx);
  
@@ -26332,7 +26389,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
          }
          #[cfg(feature = "profiler")]
          self.window_profiler.end_input(caused_invalidation);
-@@ -6388,6 +8086,7 @@ impl Window {
+@@ -6388,6 +8088,7 @@ impl Window {
          DispatchEventResult {
              propagate: cx.propagate_event,
              default_prevented: self.default_prevented,
@@ -26340,7 +26397,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
          }
      }
  
-@@ -6644,6 +8343,11 @@ impl Window {
+@@ -6644,6 +8345,11 @@ impl Window {
          }
      }
  
@@ -26352,7 +26409,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
      fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
          if self.invalidator.is_dirty() {
              self.draw(cx).clear(cx);
-@@ -6672,6 +8376,7 @@ impl Window {
+@@ -6672,6 +8378,7 @@ impl Window {
                          key: key.to_string(),
                          key_char: None,
                          modifiers: Modifiers::default(),
@@ -26360,7 +26417,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
                      });
                  }
              }
-@@ -7276,6 +8981,15 @@ impl Window {
+@@ -7276,6 +8983,15 @@ impl Window {
          self.platform_window.activate();
      }
  
@@ -26376,7 +26433,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
      /// Requests that the operating system draw attention to this window.
      pub fn request_attention(&self) {
          self.platform_window.request_attention();
-@@ -7376,6 +9090,25 @@ impl Window {
+@@ -7376,6 +9092,25 @@ impl Window {
          self.prompt.is_some()
      }
  
@@ -26402,7 +26459,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
      /// Returns the current context stack.
      pub fn context_stack(&self) -> Vec<KeyContext> {
          let node_id = self.focus_node_id_in_rendered_frame(self.focus);
-@@ -7662,6 +9395,46 @@ impl Window {
+@@ -7662,6 +9397,46 @@ impl Window {
          self.a11y.debug_tree_json()
      }
  
@@ -26449,7 +26506,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
      /// Register a listener for an accessibility action on a specific node.
      /// The listener will be called when a screen reader requests the given
      /// action on the node identified by `node_id`.
-@@ -7701,6 +9474,17 @@ impl Window {
+@@ -7701,6 +9476,17 @@ impl Window {
              }
          }
  
@@ -26467,7 +26524,30 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
          // Fall back to built-in action handling.
          match request.action {
              accesskit::Action::Click => {
-@@ -8521,6 +10305,31 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
+@@ -8459,6 +10245,22 @@ impl PaintQuad {
+     }
+ }
+ 
++pub(crate) fn continuous_corners(
++    size: Size<Pixels>,
++    radii: Corners<Pixels>,
++    style: BorderStyle,
++) -> (Corners<Pixels>, BorderStyle) {
++    if style != BorderStyle::Continuous {
++        return (radii, style);
++    }
++    if !cfg!(target_vendor = "apple") {
++        return (radii, BorderStyle::Solid);
++    }
++    let room = size.width.min(size.height) / 2.;
++    let extended = radii.map(|radius| (*radius * BorderStyle::CONTINUOUS_EXTENT).min(room));
++    (extended, style)
++}
++
+ /// Creates a quad with the given parameters.
+ pub fn quad(
+     bounds: Bounds<Pixels>,
+@@ -8521,6 +10323,31 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
  
  #[cfg(test)]
  mod tests {
@@ -26499,7 +26579,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
      use std::{
          cell::{Cell, RefCell},
          path::PathBuf,
-@@ -8532,14 +10341,53 @@ mod tests {
+@@ -8532,14 +10359,53 @@ mod tests {
          AnyWindowHandle, AppContext as _, BackGestureEvent, BackGesturePhase, Bounds, ContentMask,
          Context, CursorStyle, DispatchPhase, DragMoveEvent, Empty, ExternalDragPayload,
          ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle, InputEvent as _,
@@ -26559,7 +26639,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
      #[gpui::test]
      async fn test_focus_handle_release(cx: &mut TestAppContext) {
          let (handle, survivor) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
-@@ -8642,6 +10490,258 @@ mod tests {
+@@ -8642,6 +10508,258 @@ mod tests {
          assert!(!cx.app.borrow().windows.contains_key(window.window_id()));
      }
  
@@ -26818,7 +26898,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
      #[cfg(feature = "profiler")]
      #[gpui::test]
      fn test_frame_requests_and_skips_are_journaled(cx: &mut TestAppContext) {
-@@ -8910,6 +11010,30 @@ mod tests {
+@@ -8910,6 +11028,30 @@ mod tests {
          assert_eq!(state["visibility"]["platform"], "Hidden");
      }
  
@@ -26849,7 +26929,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
      /// Visibility transitions reach observers exactly once each, with the new
      /// state already stored on the window, and never wake the platform for a
      /// frame: the platform requests one itself when it resumes presenting.
-@@ -9212,117 +11336,594 @@ mod tests {
+@@ -9212,117 +11354,594 @@ mod tests {
          }
      }
  
@@ -27548,7 +27628,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
          );
      }
  
-@@ -9607,6 +12208,45 @@ mod tests {
+@@ -9607,6 +12226,45 @@ mod tests {
          assert_eq!(observed_appearance.get(), Some(WindowAppearance::Dark));
      }
  
@@ -27594,7 +27674,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
      #[gpui::test]
      fn queued_frame_callback_wakes_a_parked_render_loop(cx: &mut TestAppContext) {
          let window = cx.add_window(|_, _| Empty);
-@@ -9746,6 +12386,64 @@ mod tests {
+@@ -9746,6 +12404,64 @@ mod tests {
          assert_eq!(child_bounds.get().size, size(px(300.), px(200.)));
      }
  
@@ -27659,7 +27739,7 @@ index 0ff98bb4a64b81af1c6e158e26e2fa7fa4defaf7..9bc6829fc08f4ef24c730de439ba2db5
      struct FileDragView {
          path: PathBuf,
          observed_drag_moves: Rc<RefCell<Vec<Point<Pixels>>>>,
-@@ -10744,6 +13442,69 @@ mod tests {
+@@ -10744,6 +13460,69 @@ mod tests {
          });
      }
  
@@ -39305,10 +39385,10 @@ index 0000000000000000000000000000000000000000..a988581141d515552ae5a4529bce9efd
 +}
 diff --git a/third_party/gpui/gpui_apple/src/shaders.metal b/third_party/gpui/gpui_apple/src/shaders.metal
 new file mode 100644
-index 0000000000000000000000000000000000000000..dfee0658f578fa1814187996f3d67545e96e2cb0
+index 0000000000000000000000000000000000000000..9ff6a6fcf58326e8e5efcea6dffcccbd869a3285
 --- /dev/null
 +++ b/third_party/gpui/gpui_apple/src/shaders.metal
-@@ -0,0 +1,1461 @@
+@@ -0,0 +1,1479 @@
 +#include <metal_stdlib>
 +#include <simd/simd.h>
 +
@@ -39351,6 +39431,7 @@ index 0000000000000000000000000000000000000000..dfee0658f578fa1814187996f3d67545
 +float quad_sdf(float2 point, Bounds_ScaledPixels bounds,
 +               Corners_ScaledPixels corner_radii);
 +float quad_sdf_impl(float2 center_to_point, float corner_radius);
++float continuous_corner_sdf(float2 corner_center_to_point, float corner_radius);
 +float4 over(float4 below, float4 above);
 +float radians(float degrees);
 +
@@ -39492,7 +39573,9 @@ index 0000000000000000000000000000000000000000..dfee0658f578fa1814187996f3d67545
 +  }
 +
 +  // Signed distance of the point to the outside edge of the quad's border
-+  float outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
++  float outer_sdf = quad.border_style == 2
++      ? continuous_corner_sdf(corner_center_to_point, corner_radius)
++      : quad_sdf_impl(corner_center_to_point, corner_radius);
 +
 +  // Approximate signed distance of the point to the inside edge of the quad's
 +  // border. It is negative outside this edge (within the border), and
@@ -39510,6 +39593,10 @@ index 0000000000000000000000000000000000000000..dfee0658f578fa1814187996f3d67545
 +  } else if (is_beyond_inner_straight_border) {
 +    // Fast path for points that must be outside the inner edge
 +    inner_sdf = -1.0;
++  } else if (quad.border_style == 2) {
++    float width = dot(reduced_border, corner_center_to_point) /
++                  (corner_center_to_point.x + corner_center_to_point.y);
++    inner_sdf = -(outer_sdf + width);
 +  } else if (reduced_border.x == reduced_border.y) {
 +    // Fast path for circular inner edge.
 +    inner_sdf = -(outer_sdf + reduced_border.x);
@@ -40583,6 +40670,17 @@ index 0000000000000000000000000000000000000000..dfee0658f578fa1814187996f3d67545
 +    float2 corner_to_point = fabs(center_to_point) - half_size;
 +    float2 corner_center_to_point = corner_to_point + corner_radius;
 +    return quad_sdf_impl(corner_center_to_point, corner_radius);
++}
++
++float continuous_corner_sdf(float2 corner_center_to_point, float corner_radius) {
++    const float exponent = 3.25;
++    if (corner_radius == 0.0 || any(corner_center_to_point <= 0.0)) {
++        return quad_sdf_impl(corner_center_to_point, corner_radius);
++    }
++    float2 scaled = corner_center_to_point / corner_radius;
++    float norm = pow(pow(scaled.x, exponent) + pow(scaled.y, exponent), 1.0 / exponent);
++    float slope = length(pow(scaled / norm, float2(exponent - 1.0)));
++    return (norm - 1.0) * corner_radius / slope;
 +}
 +
 +// Implementation of quad signed distance field
@@ -42811,7 +42909,7 @@ index 5fd2bd7334b1dd0dc45e9550534036ad8ea3692c..ca8d2143be068332226ad30e63ef2e65
                  drop(state);
                  window.handle_input(input);
 diff --git a/third_party/gpui/gpui_linux/src/linux/wayland/window.rs b/third_party/gpui/gpui_linux/src/linux/wayland/window.rs
-index df2476dfbc667e7e1676aff64c0cd6dd7a754b78..d75d856dc60282f767c799b0d1c84f91971ac047 100644
+index df2476dfbc667e7e1676aff64c0cd6dd7a754b78..dd373f22a9ff7818bbaa057f1b62a80a54dddb65 100644
 --- a/third_party/gpui/gpui_linux/src/linux/wayland/window.rs
 +++ b/third_party/gpui/gpui_linux/src/linux/wayland/window.rs
 @@ -963,6 +963,7 @@ impl WaylandWindowStatePtr {
@@ -42836,7 +42934,20 @@ index df2476dfbc667e7e1676aff64c0cd6dd7a754b78..d75d856dc60282f767c799b0d1c84f91
      fn request_attention(&self) {}
  
      fn is_active(&self) -> bool {
-@@ -2047,11 +2055,11 @@ impl PlatformWindow for WaylandWindow {
+@@ -1970,6 +1978,12 @@ impl PlatformWindow for WaylandWindow {
+         }
+     }
+ 
++    fn titlebar_double_click(&self, is_resizable: bool, _is_minimizable: bool) {
++        if double_click_zooms(is_resizable, self.is_fullscreen()) {
++            self.zoom();
++        }
++    }
++
+     fn zoom(&self) {
+         let state = self.borrow();
+         if let Some(toplevel) = state.surface_state.toplevel() {
+@@ -2047,11 +2061,11 @@ impl PlatformWindow for WaylandWindow {
          self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
      }
  
@@ -42850,7 +42961,7 @@ index df2476dfbc667e7e1676aff64c0cd6dd7a754b78..d75d856dc60282f767c799b0d1c84f91
          };
  
          if renderer.device_lost() {
-@@ -2073,7 +2081,7 @@ impl PlatformWindow for WaylandWindow {
+@@ -2073,7 +2087,7 @@ impl PlatformWindow for WaylandWindow {
              }
  
              state.redraw_requested = true;
@@ -42859,7 +42970,7 @@ index df2476dfbc667e7e1676aff64c0cd6dd7a754b78..d75d856dc60282f767c799b0d1c84f91
          }
  
          // Surface state changed during this GPUI tick is included in this presentation.
-@@ -2082,7 +2090,8 @@ impl PlatformWindow for WaylandWindow {
+@@ -2082,7 +2096,8 @@ impl PlatformWindow for WaylandWindow {
              let callback = state.surface.frame(&state.globals.qh, state.surface.id());
              state.pending_frame_callback = Some(callback);
          }
@@ -42869,7 +42980,7 @@ index df2476dfbc667e7e1676aff64c0cd6dd7a754b78..d75d856dc60282f767c799b0d1c84f91
              state.presentation = PresentationState::Presented;
              self.0.frame_loop.set(FrameLoop::AwaitingCallback);
          } else {
-@@ -2093,6 +2102,7 @@ impl PlatformWindow for WaylandWindow {
+@@ -2093,6 +2108,7 @@ impl PlatformWindow for WaylandWindow {
          if renderer.needs_redraw() {
              state.redraw_requested = true;
          }
@@ -42877,7 +42988,30 @@ index df2476dfbc667e7e1676aff64c0cd6dd7a754b78..d75d856dc60282f767c799b0d1c84f91
      }
  
      fn schedule_frame(&self) {
-@@ -2507,7 +2517,10 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
+@@ -2397,6 +2413,22 @@ fn add_rounded_rect(
+     }
+ }
+ 
++fn double_click_zooms(is_resizable: bool, is_fullscreen: bool) -> bool {
++    is_resizable && !is_fullscreen
++}
++
++#[cfg(test)]
++mod double_click_tests {
++    use super::double_click_zooms;
++
++    #[test]
++    fn a_titlebar_double_click_never_zooms_a_full_screen_window() {
++        assert!(double_click_zooms(true, false));
++        assert!(!double_click_zooms(true, true));
++        assert!(!double_click_zooms(false, false));
++    }
++}
++
+ #[cfg(test)]
+ mod rounded_rect_tests {
+     use super::add_rounded_rect;
+@@ -2507,7 +2539,10 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
      // since KDE Plasma 6.7.
      // https://invent.kde.org/plasma/kwin/-/commit/7f9e0aa1cd2c2ab4fea1097800893b6f780089eb
      if let Some(ref background_effects_manager) = state.globals.background_effects_manager {
@@ -42889,7 +43023,7 @@ index df2476dfbc667e7e1676aff64c0cd6dd7a754b78..d75d856dc60282f767c799b0d1c84f91
              if state.background_effects.is_none() {
                  log::debug!("Using ext-background-effect protocol");
                  let background_effects = background_effects_manager.get_background_effect(
-@@ -2531,7 +2544,10 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
+@@ -2531,7 +2566,10 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
              background_effects.destroy();
          }
      } else if let Some(ref blur_manager) = state.globals.kde_blur_manager {
@@ -43977,7 +44111,7 @@ index 0000000000000000000000000000000000000000..3394d0d12fe3da61f3503d56794a065f
 +    }
 +}
 diff --git a/third_party/gpui/gpui_linux/src/linux/x11/window.rs b/third_party/gpui/gpui_linux/src/linux/x11/window.rs
-index fc280b8057d8fff05d43f72daa82f0d549096f89..0dc7fcea84c642336c8e4be16282817475d31886 100644
+index fc280b8057d8fff05d43f72daa82f0d549096f89..dbf6b0816ba886dd0c8f5e37b68fc048a099895c 100644
 --- a/third_party/gpui/gpui_linux/src/linux/x11/window.rs
 +++ b/third_party/gpui/gpui_linux/src/linux/x11/window.rs
 @@ -318,6 +318,7 @@ pub(crate) struct X11WindowStatePtr {
@@ -43996,7 +44130,30 @@ index fc280b8057d8fff05d43f72daa82f0d549096f89..0dc7fcea84c642336c8e4be162828174
          let mut state = self.0.state.borrow_mut();
  
          if let Some(parent) = state.parent.as_ref() {
-@@ -963,6 +965,7 @@ impl X11Window {
+@@ -916,12 +918,20 @@ impl Drop for X11Window {
+     }
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum WmHintPropertyState {
+-    // Remove = 0,
+-    // Add = 1,
++    Add = 1,
+     Toggle = 2,
+ }
+ 
++fn zoom_hint(maximized_vertical: bool, maximized_horizontal: bool) -> WmHintPropertyState {
++    if maximized_vertical == maximized_horizontal {
++        WmHintPropertyState::Toggle
++    } else {
++        WmHintPropertyState::Add
++    }
++}
++
+ impl X11Window {
+     pub fn new(
+         handle: AnyWindowHandle,
+@@ -963,6 +973,7 @@ impl X11Window {
              callbacks: Rc::new(RefCell::new(Callbacks::default())),
              xcb: xcb.clone(),
              x_window,
@@ -44004,7 +44161,7 @@ index fc280b8057d8fff05d43f72daa82f0d549096f89..0dc7fcea84c642336c8e4be162828174
          };
  
          let state = ptr.state.borrow_mut();
-@@ -1312,7 +1315,41 @@ impl X11WindowStatePtr {
+@@ -1312,7 +1323,41 @@ impl X11WindowStatePtr {
          bounds.map(|b| b.scale(scale_factor))
      }
  
@@ -44046,7 +44203,7 @@ index fc280b8057d8fff05d43f72daa82f0d549096f89..0dc7fcea84c642336c8e4be162828174
          let (is_resize, content_size, scale_factor) = {
              let mut state = self.state.borrow_mut();
              let bounds = bounds.map(|f| px(f as f32 / state.scale_factor));
-@@ -1320,15 +1357,18 @@ impl X11WindowStatePtr {
+@@ -1320,15 +1365,18 @@ impl X11WindowStatePtr {
              let is_resize = bounds.size.width != state.bounds.size.width
                  || bounds.size.height != state.bounds.size.height;
  
@@ -44072,7 +44229,7 @@ index fc280b8057d8fff05d43f72daa82f0d549096f89..0dc7fcea84c642336c8e4be162828174
              if let Some(renderer) = &mut state.renderer {
                  renderer.update_drawable_size(gpu_size);
              }
-@@ -1418,6 +1458,43 @@ impl X11WindowStatePtr {
+@@ -1418,6 +1466,43 @@ impl X11WindowStatePtr {
      }
  }
  
@@ -44116,7 +44273,26 @@ index fc280b8057d8fff05d43f72daa82f0d549096f89..0dc7fcea84c642336c8e4be162828174
  impl PlatformWindow for X11Window {
      fn bounds(&self) -> Bounds<Pixels> {
          self.0.state.borrow().bounds
-@@ -1779,38 +1856,33 @@ impl PlatformWindow for X11Window {
+@@ -1702,11 +1787,17 @@ impl PlatformWindow for X11Window {
+         .log_err();
+     }
+ 
++    fn titlebar_double_click(&self, is_resizable: bool, _is_minimizable: bool) {
++        if is_resizable && !self.0.state.borrow().fullscreen {
++            self.zoom();
++        }
++    }
++
+     fn zoom(&self) {
+         let state = self.0.state.borrow();
+         self.set_wm_hints(
+             || "X11 SendEvent to maximize a window failed.",
+-            WmHintPropertyState::Toggle,
++            zoom_hint(state.maximized_vertical, state.maximized_horizontal),
+             state.atoms._NET_WM_STATE_MAXIMIZED_VERT,
+             state.atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+         )
+@@ -1779,38 +1870,33 @@ impl PlatformWindow for X11Window {
          self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
      }
  
@@ -44178,6 +44354,31 @@ index fc280b8057d8fff05d43f72daa82f0d549096f89..0dc7fcea84c642336c8e4be162828174
      }
  
      fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+@@ -2096,3 +2182,24 @@ impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
+         (self.callback)();
+     }
+ }
++
++#[cfg(test)]
++mod zoom_tests {
++    use super::*;
++
++    #[test]
++    fn zoom_toggles_when_both_axes_agree_and_fills_a_half_maximized_window() {
++        assert_eq!(zoom_hint(true, true), WmHintPropertyState::Toggle);
++        assert_eq!(
++            zoom_hint(false, false),
++            WmHintPropertyState::Toggle,
++            "a second zoom before the state arrives still flips back server side"
++        );
++        assert_eq!(
++            zoom_hint(true, false),
++            WmHintPropertyState::Add,
++            "a window maximized only vertically fills both axes instead of swapping"
++        );
++        assert_eq!(zoom_hint(false, true), WmHintPropertyState::Add);
++    }
++}
 diff --git a/third_party/gpui/gpui_macos/Cargo.toml b/third_party/gpui/gpui_macos/Cargo.toml
 index c4c03f252d60c067ed62c4fe527d171779f4bc35..fca9789e211eda31b4495e9bf588fb112d0fb50c 100644
 --- a/third_party/gpui/gpui_macos/Cargo.toml
@@ -79563,7 +79764,7 @@ index e849773b1095d1f997058c473fe5587aa7ff3887..c01e22e5551445e74b7f962eb2902201
 +    return float4(0., 0., 0., input.opacity);
 +}
 diff --git a/third_party/gpui/gpui_windows/src/window.rs b/third_party/gpui/gpui_windows/src/window.rs
-index 34181383bc3016ccfb3c05441581c12fcb00f7a7..929911f9e7493c8fa908cf034d6ce77506333838 100644
+index 34181383bc3016ccfb3c05441581c12fcb00f7a7..d284bbb977d3e8b3d9eb7d264db6d0f6ebdcbacf 100644
 --- a/third_party/gpui/gpui_windows/src/window.rs
 +++ b/third_party/gpui/gpui_windows/src/window.rs
 @@ -109,6 +109,7 @@ pub(crate) struct WindowsWindowInner {
@@ -79601,7 +79802,7 @@ index 34181383bc3016ccfb3c05441581c12fcb00f7a7..929911f9e7493c8fa908cf034d6ce775
          unsafe { ShowWindowAsync(self.0.hwnd, SW_HIDE).ok().log_err() };
          // `DestroyWindow` below sends `WM_SHOWWINDOW`; without a callback the
          // resulting visibility report has nothing to notify.
-@@ -622,9 +629,9 @@ impl Drop for WindowsWindow {
+@@ -622,15 +629,38 @@ impl Drop for WindowsWindow {
              .spawn(async move {
                  this.dialog_owner.when_idle().await;
                  let handle = this.hwnd;
@@ -79614,7 +79815,36 @@ index 34181383bc3016ccfb3c05441581c12fcb00f7a7..929911f9e7493c8fa908cf034d6ce775
                  }
              })
              .detach();
-@@ -937,6 +944,11 @@ impl PlatformWindow for WindowsWindow {
+     }
+ }
+ 
++fn zoom_show_command(is_maximized: bool) -> SHOW_WINDOW_CMD {
++    if is_maximized { SW_NORMAL } else { SW_MAXIMIZE }
++}
++
++fn window_move_command(is_movable: bool, is_fullscreen: bool) -> Option<u32> {
++    (is_movable && !is_fullscreen).then_some(SC_MOVE | HTCAPTION)
++}
++
++fn titlebar_double_click_command(
++    is_resizable: bool,
++    is_fullscreen: bool,
++    is_maximized: bool,
++) -> Option<u32> {
++    if !is_resizable || is_fullscreen {
++        return None;
++    }
++    Some(if is_maximized {
++        SC_RESTORE
++    } else {
++        SC_MAXIMIZE
++    })
++}
++
+ impl PlatformWindow for WindowsWindow {
+     fn bounds(&self) -> Bounds<Pixels> {
+         self.state.bounds()
+@@ -937,6 +967,11 @@ impl PlatformWindow for WindowsWindow {
                  // DWMSBT_TABBEDWINDOW => MicaAlt
                  dwm_set_window_composition_attribute(hwnd, 4);
              }
@@ -79626,7 +79856,58 @@ index 34181383bc3016ccfb3c05441581c12fcb00f7a7..929911f9e7493c8fa908cf034d6ce775
          }
      }
  
-@@ -1033,20 +1045,81 @@ impl PlatformWindow for WindowsWindow {
+@@ -947,7 +982,9 @@ impl PlatformWindow for WindowsWindow {
+     fn zoom(&self) {
+         unsafe {
+             if IsWindowVisible(self.0.hwnd).as_bool() {
+-                ShowWindowAsync(self.0.hwnd, SW_MAXIMIZE).ok().log_err();
++                ShowWindowAsync(self.0.hwnd, zoom_show_command(self.state.is_maximized()))
++                    .ok()
++                    .log_err();
+             } else if let Some(mut status) = self.state.initial_placement.take() {
+                 status.state = WindowOpenState::Maximized;
+                 self.state.initial_placement.set(Some(status));
+@@ -955,6 +992,39 @@ impl PlatformWindow for WindowsWindow {
+         }
+     }
+ 
++    fn start_window_move(&self) {
++        if let Some(command) = window_move_command(self.0.is_movable, self.state.is_fullscreen()) {
++            unsafe {
++                ReleaseCapture().log_err();
++                PostMessageW(
++                    Some(self.0.hwnd),
++                    WM_SYSCOMMAND,
++                    WPARAM(command as usize),
++                    LPARAM(0),
++                )
++                .log_err();
++            }
++        }
++    }
++
++    fn titlebar_double_click(&self, is_resizable: bool, _is_minimizable: bool) {
++        if let Some(command) = titlebar_double_click_command(
++            is_resizable,
++            self.state.is_fullscreen(),
++            self.state.is_maximized(),
++        ) {
++            unsafe {
++                PostMessageW(
++                    Some(self.0.hwnd),
++                    WM_SYSCOMMAND,
++                    WPARAM(command as usize),
++                    LPARAM(0),
++                )
++                .log_err();
++            }
++        }
++    }
++
+     fn toggle_fullscreen(&self) {
+         if unsafe { IsWindowVisible(self.0.hwnd).as_bool() } {
+             self.0.toggle_fullscreen();
+@@ -1033,20 +1103,81 @@ impl PlatformWindow for WindowsWindow {
              .set(Some(callback));
      }
  
@@ -79714,7 +79995,7 @@ index 34181383bc3016ccfb3c05441581c12fcb00f7a7..929911f9e7493c8fa908cf034d6ce775
      }
  
      fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
-@@ -1601,27 +1674,24 @@ fn retrieve_window_placement(
+@@ -1601,27 +1732,24 @@ fn retrieve_window_placement(
      Ok(placement)
  }
  
@@ -79747,3 +80028,51 @@ index 34181383bc3016ccfb3c05441581c12fcb00f7a7..929911f9e7493c8fa908cf034d6ce775
      }
  }
  
+@@ -1705,9 +1833,14 @@ fn is_cloaked(hwnd: HWND) -> bool {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::ClickState;
++    use super::{
++        ClickState, titlebar_double_click_command, window_move_command, zoom_show_command,
++    };
+     use gpui::{DevicePixels, MouseButton, point};
+     use std::time::Duration;
++    use windows::Win32::UI::WindowsAndMessaging::{
++        HTCAPTION, SC_MAXIMIZE, SC_MOVE, SC_RESTORE, SW_MAXIMIZE, SW_NORMAL,
++    };
+ 
+     #[test]
+     fn test_double_click_interval() {
+@@ -1757,4 +1890,31 @@ mod tests {
+             1
+         );
+     }
++
++    #[test]
++    fn a_drag_moves_only_a_movable_window_that_is_not_full_screen() {
++        assert_eq!(window_move_command(true, false), Some(SC_MOVE | HTCAPTION));
++        assert_eq!(window_move_command(false, false), None);
++        assert_eq!(window_move_command(true, true), None);
++    }
++
++    #[test]
++    fn a_titlebar_double_click_maximizes_or_restores_like_the_system_caption() {
++        assert_eq!(
++            titlebar_double_click_command(true, false, false),
++            Some(SC_MAXIMIZE)
++        );
++        assert_eq!(
++            titlebar_double_click_command(true, false, true),
++            Some(SC_RESTORE)
++        );
++        assert_eq!(titlebar_double_click_command(false, false, false), None);
++        assert_eq!(titlebar_double_click_command(true, true, false), None);
++    }
++
++    #[test]
++    fn zoom_restores_a_maximized_window_and_maximizes_any_other() {
++        assert_eq!(zoom_show_command(true), SW_NORMAL);
++        assert_eq!(zoom_show_command(false), SW_MAXIMIZE);
++    }
+ }

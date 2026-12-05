@@ -59,6 +59,7 @@ pub struct CoordinatorConfig {
     pub release_notes_launch: Option<ardia_state::ntp_extras::InspectedReleaseNotes>,
     pub release_notes_page: Option<String>,
     pub app_version: Option<String>,
+    pub documents_dir: Option<PathBuf>,
 }
 
 impl Default for CoordinatorConfig {
@@ -79,6 +80,7 @@ impl Default for CoordinatorConfig {
             release_notes_launch: None,
             release_notes_page: None,
             app_version: None,
+            documents_dir: None,
         }
     }
 }
@@ -87,6 +89,7 @@ impl Default for CoordinatorConfig {
 pub(crate) struct QuitAttempt {
     pub id: u64,
     pub from_system: bool,
+    pub from_app: bool,
     pub downloads_confirmed: bool,
     pub handed_to_engine: bool,
     pub update_hold_until: Option<std::time::Instant>,
@@ -100,6 +103,10 @@ struct DownloadQuitHold {
 }
 
 static QUIT_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn quit_question_tag(attempt: u64) -> String {
+    format!("quit-question-{attempt}")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostedWindow {
@@ -146,6 +153,9 @@ pub enum ShellEffect {
         count: u32,
         attempt: u64,
     },
+    DismissQuitQuestion {
+        attempt: u64,
+    },
     InstallMenu,
     Copy(String),
     Quit,
@@ -168,6 +178,7 @@ pub enum ShellEffect {
     },
     Confirm(crate::webkit::tabs::ConfirmRequest),
     SystemContrast(bool),
+    SystemReduceMotion(bool),
     ScreenLocked,
     ToggleKeepOnTop {
         window: WindowId,
@@ -244,6 +255,7 @@ pub struct Bridge {
         HashMap<EngineTabId, crate::counted::Counted<crate::events_pump::PendingLink>>,
     pub(crate) stray_rewrites: HashMap<EngineTabId, crate::new_tab_links::StrayRewrite>,
     pub(crate) link_notes: HashMap<EngineTabId, crate::link_clicks::LinkNotes>,
+    pub(crate) app_link_tabs: crate::app_link_tabs::AppLinkTabs,
     pub(crate) link_clicks: HashMap<EngineTabId, bool>,
     pub(crate) link_waits: HashSet<EngineTabId>,
     pub(crate) link_peeks: HashMap<TabId, std::time::Instant>,
@@ -251,6 +263,10 @@ pub struct Bridge {
     pub(crate) page_notes: crate::page_notifications::Book,
     pub shown: HashMap<WindowId, Vec<TabId>>,
     pub(crate) page_slots: HashMap<WindowId, Vec<(TabId, Rect)>>,
+    pub(crate) page_holes: HashMap<WindowId, Vec<(TabId, ardia_engine::PageHole)>>,
+    pub(crate) page_presses: HashSet<WindowId>,
+    #[cfg(windows)]
+    pub(crate) page_inert_wanted: HashSet<WindowId>,
     pub(crate) placed_slots:
         HashMap<WindowId, HashMap<EngineTabId, crate::reconcile::SlotPlacement>>,
     pub(crate) page_slot_retries: HashMap<WindowId, std::time::Instant>,
@@ -325,6 +341,7 @@ pub struct Bridge {
     pub scrolled_down: HashSet<TabId>,
     pub back_to_new_tab: HashSet<TabId>,
     pub new_tab_shown: HashMap<TabId, (String, String, Option<String>)>,
+    pub engine_new_tabs: HashSet<TabId>,
     pub new_tab_pages: crate::new_tab_pages::NewTabPages,
     pub import: Option<ImportProgress>,
     pub import_runs: u64,
@@ -617,6 +634,13 @@ impl AppCoordinator {
         )
     }
 
+    pub fn documents_dir(&self) -> Option<&std::path::Path> {
+        self.config
+            .documents_dir
+            .as_deref()
+            .or(self.config.data_dir.as_deref())
+    }
+
     pub fn config(&self) -> &CoordinatorConfig {
         &self.config
     }
@@ -672,7 +696,7 @@ impl AppCoordinator {
     }
 
     pub fn rollback_pending_release_notes(&self) -> bool {
-        let Some(dir) = self.config.data_dir.as_deref() else {
+        let Some(dir) = self.documents_dir() else {
             return true;
         };
         ardia_state::ntp_extras::rollback_release_notes_with(
@@ -2398,6 +2422,7 @@ impl AppCoordinator {
         if url.is_empty() {
             return;
         }
+        self.bridge.lock().engine_new_tabs.remove(tab);
         if let Some(page) = ardia_ui::InternalPage::of(url) {
             self.show_internal_page(tab, &page);
             return;
@@ -2920,14 +2945,15 @@ impl AppCoordinator {
     }
 
     pub(crate) fn claim_quit_attempt(&self, from_system: bool) -> Option<u64> {
-        let mut attempt = self.quit_attempt.lock();
         if from_system
-            && attempt.is_some_and(|pending| pending.from_system && !pending.handed_to_engine)
+            && self
+                .take_quit_attempt(|pending| pending.from_system && !pending.handed_to_engine)
+                .is_some()
         {
-            attempt.take();
             ardia_telemetry::counts::count("quit_answers_for_ended_attempts");
             log::info!("a new system quit replaced a question left from an older one");
         }
+        let mut attempt = self.quit_attempt.lock();
         let (id, fresh) = match attempt.as_mut() {
             Some(pending) => {
                 pending.from_system |= from_system;
@@ -2938,6 +2964,7 @@ impl AppCoordinator {
                 *attempt = Some(QuitAttempt {
                     id,
                     from_system,
+                    from_app: !from_system,
                     downloads_confirmed: false,
                     handed_to_engine: false,
                     update_hold_until: None,
@@ -2952,11 +2979,45 @@ impl AppCoordinator {
         fresh.then_some(id)
     }
 
-    pub(crate) fn quit_attempt_is(&self, id: u64) -> bool {
-        self.quit_attempt
-            .lock()
-            .as_ref()
-            .is_some_and(|attempt| attempt.id == id)
+    fn take_quit_attempt(&self, ends: impl FnOnce(&QuitAttempt) -> bool) -> Option<QuitAttempt> {
+        let ended = {
+            let mut attempt = self.quit_attempt.lock();
+            if attempt.as_ref().is_some_and(ends) {
+                attempt.take()
+            } else {
+                None
+            }
+        };
+        if let Some(ended) = ended {
+            self.effect(ShellEffect::DismissQuitQuestion { attempt: ended.id });
+        }
+        ended
+    }
+
+    pub(crate) fn quit_attempt_is_live(&self, id: u64) -> bool {
+        let Some(attempt) = *self.quit_attempt.lock() else {
+            return false;
+        };
+        if attempt.id != id {
+            return false;
+        }
+        if !attempt.from_system {
+            return true;
+        }
+        let engine_attempt = self.system_quit.lock().attempt().cloned();
+        engine_attempt.is_some_and(|engine_attempt| self.engine_quit_is_open(&engine_attempt))
+    }
+
+    pub(crate) fn retire_quit_attempt(&self, id: u64) {
+        let Some(ended) = self.take_quit_attempt(|attempt| attempt.id == id) else {
+            return;
+        };
+        if ended.from_system {
+            let mut system_quit = self.system_quit.lock();
+            if system_quit.app_decided(id, false).is_some() {
+                system_quit.answer_refused();
+            }
+        }
     }
 
     pub(crate) fn continue_quit(&self, attempt: u64) {
@@ -3159,8 +3220,9 @@ impl AppCoordinator {
         let Some(engine_attempt) =
             decided.filter(|engine_attempt| self.engine_quit_is_open(engine_attempt))
         else {
-            self.system_quit.lock().answer_refused();
-            self.engine_quit_ended(Some(attempt.id));
+            let ended = self.system_quit.lock().answer_refused();
+            self.take_quit_attempt(|open| open.id == attempt.id);
+            self.apply_quit_end(ended);
             ardia_telemetry::counts::count("quit_answers_for_ended_attempts");
             log::info!("the system quit was answered after the engine had already ended it");
             return;
@@ -3172,7 +3234,7 @@ impl AppCoordinator {
         }
         if !self.answer_engine_quit(true, &engine_attempt) {
             let ended = self.system_quit.lock().answer_refused();
-            self.quit_attempt.lock().take();
+            self.take_quit_attempt(|_| true);
             self.apply_quit_end(ended);
         }
     }
@@ -3208,15 +3270,7 @@ impl AppCoordinator {
     }
 
     pub(crate) fn end_quit_attempt(&self, id: u64) {
-        let ended = {
-            let mut attempt = self.quit_attempt.lock();
-            if attempt.is_some_and(|attempt| attempt.id == id) {
-                attempt.take()
-            } else {
-                None
-            }
-        };
-        let Some(ended) = ended else {
+        let Some(ended) = self.take_quit_attempt(|attempt| attempt.id == id) else {
             ardia_telemetry::counts::count("quit_answers_for_ended_attempts");
             log::info!("an answer for a quit that already ended changed nothing");
             return;
@@ -3244,9 +3298,24 @@ impl AppCoordinator {
         let Some(app) = app else {
             return;
         };
-        let mut attempt = self.quit_attempt.lock();
-        if attempt.is_some_and(|open| open.id == app) {
-            attempt.take();
+        let kept_for_user = {
+            let mut attempt = self.quit_attempt.lock();
+            let Some(open) = attempt.as_mut().filter(|open| open.id == app) else {
+                return;
+            };
+            if !open.from_app {
+                attempt.take();
+                false
+            } else {
+                open.from_system = false;
+                true
+            }
+        };
+        if kept_for_user {
+            ardia_telemetry::counts::count("quit_questions_kept_for_the_user");
+            log::info!("the system quit ended, and the user's own quit question stays");
+        } else {
+            self.effect(ShellEffect::DismissQuitQuestion { attempt: app });
         }
     }
 
@@ -3258,12 +3327,7 @@ impl AppCoordinator {
     }
 
     fn leave_shutdown(&self) {
-        {
-            let mut attempt = self.quit_attempt.lock();
-            if attempt.is_some_and(|attempt| attempt.handed_to_engine) {
-                attempt.take();
-            }
-        }
+        self.take_quit_attempt(|attempt| attempt.handed_to_engine);
         self.download_quit_holds.lock().clear();
         self.shutting_down.store(false, Ordering::Release);
         self.hidden_wake();
@@ -3308,8 +3372,8 @@ impl AppCoordinator {
     }
 
     pub(crate) fn engine_will_shut_down(&self) {
-        let ended = self.system_quit.lock().will_shut_down();
-        self.engine_quit_ended(ended.app);
+        self.system_quit.lock().will_shut_down();
+        self.take_quit_attempt(|open| !open.handed_to_engine);
         self.shutting_down.store(true, Ordering::Release);
         crate::webkit::page::flush_history();
     }
@@ -4267,6 +4331,13 @@ impl UiHost for AppCoordinator {
     }
 
     fn toggle_devtools(&self, tab: TabId) {
+        if self.runs_in_webkit(&tab) {
+            let _ = crate::app_commands::show_web_inspector(
+                &tab,
+                crate::webkit::page_file::InspectorPanel::Toggle,
+            );
+            return;
+        }
         let open = self.devtools_open(&tab);
         self.with_engine_tab(&tab, "toggle DevTools", |engine, id| {
             if open {
@@ -4296,6 +4367,12 @@ impl UiHost for AppCoordinator {
         self.with_engine_tab(&tab, "cast", |engine, id| {
             engine.show_cast_dialog(id).map(|_| ())
         });
+    }
+
+    fn copy_screenshot(&self, tab: TabId) {
+        if let Err(why) = self.capture_visible_page_in(&tab) {
+            log::warn!("copy screenshot refused: {why}");
+        }
     }
 
     fn share_tab(&self, tab: TabId) {
@@ -4365,15 +4442,37 @@ impl UiHost for AppCoordinator {
             .is_some_and(|engine| engine.app_owns_windows())
     }
 
-    fn page_slots(&self, window: WindowId, frames: Vec<(TabId, Rect)>) {
+    fn page_slots(
+        &self,
+        window: WindowId,
+        frames: Vec<(TabId, Rect)>,
+        holes: Vec<(TabId, ardia_engine::PageHole)>,
+    ) {
         if self.is_shutting_down() || self.store.snapshot().window(window.as_str()).is_none() {
             return;
         }
+        let holes = if self
+            .engine()
+            .is_some_and(|engine| engine.backend() == ardia_engine::EngineBackend::Windows)
+        {
+            holes
+        } else {
+            Vec::new()
+        };
         let mut bridge = self.bridge.lock();
-        if bridge.page_slots.get(&window) == Some(&frames) {
+        let same_holes = bridge
+            .page_holes
+            .get(&window)
+            .map_or(holes.is_empty(), |known| known == &holes);
+        if bridge.page_slots.get(&window) == Some(&frames) && same_holes {
             return;
         }
-        bridge.page_slots.insert(window, frames);
+        bridge.page_slots.insert(window.clone(), frames);
+        if holes.is_empty() {
+            bridge.page_holes.remove(&window);
+        } else {
+            bridge.page_holes.insert(window, holes);
+        }
         drop(bridge);
         self.mark_dirty();
     }
@@ -5076,6 +5175,16 @@ impl UiHost for AppCoordinator {
         self.hover_player_waits_for_playback_for(tab_id)
     }
 
+    fn page_editing_text(&self, tab_id: &TabId) -> Option<bool> {
+        let engine_tab = self.engine_tab(tab_id)?;
+        let engine = self.engine()?;
+        let side = self.side()?.borrow();
+        let view = side.views.get(&engine_tab)?;
+        engine
+            .page_view(view, ardia_engine::PageViewQuery::IsEditingText)
+            .ok()
+    }
+
     fn sidebar_player_tab(&self, window_id: &WindowId, profile_id: &ProfileId) -> Option<TabId> {
         self.sidebar_player_for(window_id, profile_id)
     }
@@ -5235,11 +5344,11 @@ impl UiHost for AppCoordinator {
     }
 
     fn onboarding_record(&self) -> Option<ardia_ui::OnboardingRecord> {
-        crate::onboarding_doc::read(self.config.data_dir.as_deref()?)
+        crate::onboarding_doc::read(self.documents_dir()?)
     }
 
     fn save_onboarding(&self, record: ardia_ui::OnboardingRecord) {
-        if let Some(dir) = self.config.data_dir.clone() {
+        if let Some(dir) = self.documents_dir().map(std::path::Path::to_path_buf) {
             std::thread::spawn(move || crate::onboarding_doc::write(&dir, &record));
         }
     }
@@ -5401,6 +5510,30 @@ impl UiHost for AppCoordinator {
 
     fn has_retired_tab_pictures(&self) -> bool {
         self.has_retired_pictures()
+    }
+
+    fn take_page_press(&self, window: &WindowId) -> bool {
+        self.bridge.lock().page_presses.remove(window)
+    }
+
+    fn set_page_inert(&self, window: WindowId, inert: bool) {
+        #[cfg(windows)]
+        {
+            let mut bridge = self.bridge.lock();
+            if inert {
+                bridge.page_inert_wanted.insert(window.clone());
+            } else {
+                bridge.page_inert_wanted.remove(&window);
+            }
+            drop(bridge);
+            if inert {
+                self.hold_page(&window);
+            } else {
+                crate::page_inert::release(&window);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (window, inert);
     }
 
     fn take_retired_tab_pictures(&self) -> Vec<Arc<gpui::RenderImage>> {
@@ -5922,6 +6055,11 @@ impl UiHost for AppCoordinator {
     }
 
     fn unregister_gpui_window(&self, window_id: WindowId) {
+        #[cfg(windows)]
+        {
+            self.bridge.lock().page_inert_wanted.remove(&window_id);
+            crate::page_inert::forget(&window_id);
+        }
         self.end_capture_in(&window_id);
         let removed = self.bridge.lock().gpui.remove(&window_id).is_some();
         if !removed || self.config.hosts_native_windows || self.is_shutting_down() {
@@ -6613,6 +6751,11 @@ mod tests {
         mock.emit(system_quit_attempt("terminateUnanswered", "1"));
         app.pump();
         assert_eq!(current_attempt(&app), 0, "the engine ended that quit");
+        assert!(
+            app.take_effects()
+                .contains(&ShellEffect::DismissQuitQuestion { attempt: first }),
+            "the ended quit's question closes"
+        );
         mock.emit(system_quit_attempt("terminateRequested", "2"));
         app.pump();
         assert_eq!(download_questions(&app), [(1, true)], "the new quit asks");
@@ -7113,6 +7256,47 @@ mod tests {
         assert!(!app.is_shutting_down());
         app.quit_with_downloads_confirmed(second);
         assert!(app.take_effects().contains(&ShellEffect::Quit));
+    }
+
+    #[test]
+    fn the_users_own_quit_outlives_a_system_quit_that_joined_it() {
+        let (app, mock) = quitting_app();
+        app.request_quit_from_user();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        let own = current_attempt(&app);
+        mock.emit(system_quit_attempt("terminateRequested", "1"));
+        app.pump();
+        assert!(
+            download_questions(&app).is_empty(),
+            "the system quit joins the open question"
+        );
+        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
+        app.pump();
+        assert_eq!(current_attempt(&app), own, "the user's question stays live");
+        app.quit_with_downloads_confirmed(own);
+        assert!(
+            app.take_effects().contains(&ShellEffect::Quit),
+            "answering Quit quits"
+        );
+        assert!(terminate_answers(&mock).is_empty());
+    }
+
+    #[test]
+    fn a_shutdown_after_the_system_quit_ended_ends_the_users_question_too() {
+        let (app, mock) = quitting_app();
+        app.request_quit_from_user();
+        assert_eq!(download_questions(&app), [(1, true)]);
+        let own = current_attempt(&app);
+        mock.emit(system_quit_attempt("terminateRequested", "1"));
+        app.pump();
+        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
+        mock.emit(ardia_engine::EngineEvent::WillShutDown);
+        app.pump();
+        app.quit_with_downloads_confirmed(own);
+        assert!(
+            !app.take_effects().contains(&ShellEffect::Quit),
+            "the engine is already shutting down"
+        );
     }
 
     fn terminate_answers(mock: &ardia_engine::MockBrowserEngine) -> Vec<bool> {
@@ -7773,5 +7957,77 @@ mod tests {
         );
         app.request_quit_from_user();
         assert_eq!(download_questions(&app), [(1, true)]);
+    }
+
+    #[test]
+    fn answering_an_ordinary_quit_warning_after_a_joined_system_quit_ended_frees_subsequent_quits()
+    {
+        let warnings = crate::close_warnings::WarningCaptureGuard::new();
+        let (app, mock) = plain_app();
+        app.dispatch_action(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("warnBeforeQuitting", true),
+            from_sync: false,
+        })
+        .expect("settings");
+        app.take_effects();
+
+        app.request_quit_from_user();
+        let first_attempt = current_attempt(&app);
+        assert_ne!(first_attempt, 0);
+        let first_reply = warnings
+            .take_reply()
+            .expect("the user's quit opens an ordinary quit warning");
+
+        mock.emit(system_quit_attempt("terminateRequested", "1"));
+        app.pump();
+        assert!(
+            warnings.take_reply().is_none(),
+            "the system quit joins the existing quit warning"
+        );
+        assert_eq!(current_attempt(&app), first_attempt);
+
+        mock.emit(ardia_engine::EngineEvent::QuitCancelled);
+        first_reply
+            .send(crate::close_warnings::WarningAnswer {
+                confirmed: true,
+                suppressed: false,
+                dismissed: false,
+            })
+            .expect("send warning answer");
+        app.poll_parked();
+        assert!(!quits(&app));
+        assert!(terminate_attempts(&mock).is_empty());
+        assert_eq!(
+            current_attempt(&app),
+            0,
+            "answering the warning retires the ended quit attempt"
+        );
+
+        app.pump();
+        assert_eq!(
+            current_attempt(&app),
+            0,
+            "applying QuitCancelled does not revive the answered quit attempt"
+        );
+
+        app.request_quit_from_user();
+        let second_attempt = current_attempt(&app);
+        assert_ne!(second_attempt, 0);
+        assert_ne!(second_attempt, first_attempt);
+        let second_reply = warnings
+            .take_reply()
+            .expect("a subsequent quit opens a fresh quit warning");
+        second_reply
+            .send(crate::close_warnings::WarningAnswer {
+                confirmed: true,
+                suppressed: false,
+                dismissed: false,
+            })
+            .expect("send second warning answer");
+        app.poll_parked();
+        assert!(
+            quits(&app),
+            "confirming the subsequent quit warning quits the app"
+        );
     }
 }

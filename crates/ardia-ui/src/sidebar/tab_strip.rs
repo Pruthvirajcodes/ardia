@@ -959,13 +959,15 @@ fn group_drop(
 ) -> impl Fn(&TabDrag, &mut gpui::Window, &mut gpui::App) + 'static {
     let emit = c.emit.clone();
     let window_id = c.window.id.clone();
-    let first = c.state.window(c.window.id.as_str()).and_then(|w| {
-        let members = c.state.group(group.as_str())?;
-        w.tab_ids
-            .iter()
-            .find(|t| members.tab_ids.contains(t))
-            .cloned()
-    });
+    let (first, next) = c
+        .state
+        .window(c.window.id.as_str())
+        .and_then(|w| {
+            let members = c.state.group(group.as_str())?;
+            let at = w.tab_ids.iter().position(|t| members.tab_ids.contains(t))?;
+            Some((w.tab_ids.get(at).cloned(), w.tab_ids.get(at + 1).cloned()))
+        })
+        .unwrap_or_default();
     move |drag: &TabDrag, window, cx| {
         if local_commit(&window_id, &emit, window, cx) {
             return;
@@ -975,7 +977,11 @@ fn group_drop(
             &window_id,
             &drag.tab,
             StripDrop::Beside {
-                before: first.clone().filter(|t| *t != drag.tab),
+                before: if first.as_ref() == Some(&drag.tab) {
+                    next.clone()
+                } else {
+                    first.clone()
+                },
             },
             window,
             cx,
@@ -1031,7 +1037,6 @@ fn tuck_target(c: &Chrome, group: &GroupId) -> Option<TabId> {
 
 thread_local! {
     static FLOATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static STILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn floating() -> bool {
@@ -1039,7 +1044,7 @@ fn floating() -> bool {
 }
 
 fn strip_still() -> bool {
-    STILL.with(|f| f.get())
+    crate::sidebar::motion_clock::still()
 }
 
 fn tab_chip_tucked(c: &Chrome, tab: &Tab, width: f32, tuck: Option<TabId>) -> AnyElement {
@@ -1942,6 +1947,7 @@ fn strip_glass_ring(c: &Chrome, tab: &Tab, outline: bool) -> Vec<AnyElement> {
                 .absolute()
                 .inset_0()
                 .rounded(px(radius))
+                .continuous_corners()
                 .border(px(stroke))
                 .border_color(color)
                 .into_any_element(),
@@ -2045,7 +2051,10 @@ fn pinned_dock(c: &Chrome, ids: &[TabId]) -> AnyElement {
             }
         })
         .when(
-            crate::sidebar::dock_drag::moving(c.window.id.as_str(), std::time::Instant::now()),
+            crate::sidebar::dock_drag::moving(
+                c.window.id.as_str(),
+                crate::sidebar::motion_clock::now(),
+            ),
             |this| this.child(crate::sidebar::tab_row::frame_pump()),
         )
         .children(ids.iter().enumerate().filter_map(|(index, id)| {
@@ -2054,7 +2063,7 @@ fn pinned_dock(c: &Chrome, ids: &[TabId]) -> AnyElement {
                 c.window.id.as_str(),
                 index,
                 id,
-                std::time::Instant::now(),
+                crate::sidebar::motion_clock::now(),
             );
             let cells = all_cells.clone();
             if let Some(ardia_state::model::TabPin::Tile {
@@ -2080,6 +2089,7 @@ fn pinned_dock(c: &Chrome, ids: &[TabId]) -> AnyElement {
                 .w(px(PINNED_CELL - PINNED_FACE_INSET * 2.0))
                 .h(px(ITEM_HEIGHT - 1.0 - PINNED_FACE_INSET * 2.0))
                 .rounded(px(pinned_face_radius()))
+                .continuous_corners()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2165,7 +2175,7 @@ fn dock_moved<T: 'static>(
     let window = c.window.id.as_str().to_owned();
     move |event, w, _| {
         let (x, y) = crate::scale::logical_point(event.event.position);
-        if crate::sidebar::dock_drag::moved(&window, x, y, std::time::Instant::now()) {
+        if crate::sidebar::dock_drag::moved(&window, x, y, crate::sidebar::motion_clock::now()) {
             w.refresh();
         }
     }
@@ -2181,7 +2191,7 @@ pub fn dock_commit(
         return false;
     }
     let Some((moving, before)) =
-        crate::sidebar::dock_drag::release(window, std::time::Instant::now())
+        crate::sidebar::dock_drag::release(window, crate::sidebar::motion_clock::now())
     else {
         return false;
     };
@@ -2280,6 +2290,7 @@ impl Render for FolderCellDrag {
             .w(px(PINNED_CELL - PINNED_FACE_INSET * 2.0))
             .h(px(ITEM_HEIGHT - 1.0 - PINNED_FACE_INSET * 2.0))
             .rounded(px(pinned_face_radius()))
+            .continuous_corners()
             .bg(p.tab_hover)
             .flex()
             .items_center()
@@ -2376,6 +2387,7 @@ fn dock_folder_cell(
         .w(px(PINNED_CELL - PINNED_FACE_INSET * 2.0))
         .h(px(ITEM_HEIGHT - 1.0 - PINNED_FACE_INSET * 2.0))
         .rounded(px(pinned_face_radius()))
+        .continuous_corners()
         .flex()
         .items_center()
         .justify_center()
@@ -2588,12 +2600,19 @@ fn scroll_of(window: &WindowId) -> ScrollMemo {
     })
 }
 
-pub fn strip_left(full_screen: bool) -> f32 {
-    if full_screen {
-        8.0
-    } else {
+pub fn strip_left(full_screen: bool, menu: bool) -> f32 {
+    if !full_screen {
         TRAFFIC_LIGHTS_WIDTH + LIGHTS_GAP
+    } else if menu {
+        full_screen_menu_right() + LIGHTS_GAP
+    } else {
+        8.0
     }
+}
+
+pub fn full_screen_menu_right() -> f32 {
+    use crate::window::caption_buttons::{BUTTON, control_center};
+    control_center(ardia_theme::layout::lights::TOP_STRIP_CENTER, 0)[0] + BUTTON / 2.0
 }
 
 pub fn strip_right(controls: f32) -> f32 {
@@ -2651,7 +2670,7 @@ fn incoming_gap(width: f32) -> AnyElement {
 
 fn bounds_probe(window: WindowId, order: std::sync::Arc<Vec<WindowId>>) -> AnyElement {
     canvas(
-        move |_, w, cx| {
+        move |_, w, _cx| {
             let b = w.bounds();
             crate::sidebar::strip_drag::note_window_order(order.clone());
             crate::sidebar::strip_drag::note_bounds(
@@ -2663,7 +2682,6 @@ fn bounds_probe(window: WindowId, order: std::sync::Arc<Vec<WindowId>>) -> AnyEl
                     h: crate::scale::points(b.size.height),
                 },
             );
-            STILL.with(|f| f.set(cx.reduce_motion()));
         },
         |_, _, _, _| {},
     )
@@ -3622,7 +3640,10 @@ pub const STRIP_LABEL_FROM: f32 = 700.0;
 
 pub fn tab_strip(c: &Chrome, rect: Rect) -> AnyElement {
     let full_screen = c.window.is_full_screen();
-    let left = strip_left(full_screen);
+    let left = strip_left(
+        full_screen,
+        crate::sidebar::app_menu::shown_on(ardia_state::shortcuts::Platform::current()),
+    );
     let downloads = crate::sidebar::header::has_downloads(c);
     let fit = if rect.w < STRIP_LABEL_FROM {
         crate::sidebar::update_button::Fit::Icon
@@ -3816,14 +3837,30 @@ fn reveal_peek(window: &WindowId) -> (bool, bool) {
         let was_out = p.out;
         let changed = !was_out || p.leave_at.is_some();
         if changed {
-            p.show(std::time::Instant::now());
+            p.show(crate::sidebar::motion_clock::now());
         }
         (changed, !was_out)
     })
 }
 
-pub fn strip_peek(c: &Chrome, window_width: f32) -> AnyElement {
-    let now = std::time::Instant::now();
+pub fn peek_controls_first() -> [f32; 2] {
+    use crate::window::caption_buttons::{BUTTON, LEAD};
+    [PEEK_CONTROLS_LEFT + LEAD + BUTTON / 2.0, PEEK_HEIGHT / 2.0]
+}
+
+pub const PEEK_CONTROLS_LEFT: f32 = 8.0;
+
+pub fn peek_controls_room(count: usize) -> f32 {
+    if count == 0 {
+        0.0
+    } else {
+        count as f32 * crate::window::caption_buttons::PITCH + 4.0
+    }
+}
+
+pub fn strip_peek(c: &Chrome, window_width: f32, controls: Vec<AnyElement>) -> AnyElement {
+    let controls_room = peek_controls_room(controls.len());
+    let now = crate::sidebar::motion_clock::now();
     let (slide, running, sliding) = with_peek(&c.window.id, |p| {
         p.tick(now);
         (p.value(now), p.running(now), p.sliding(now))
@@ -3853,7 +3890,7 @@ pub fn strip_peek(c: &Chrome, window_width: f32) -> AnyElement {
                         if phase == gpui::DispatchPhase::Capture {
                             let dragging = cx.has_active_drag();
                             with_peek(&exit_window, |p| {
-                                p.leave_from(std::time::Instant::now(), dragging)
+                                p.leave_from(crate::sidebar::motion_clock::now(), dragging)
                             });
                             w.refresh();
                         }
@@ -3865,7 +3902,7 @@ pub fn strip_peek(c: &Chrome, window_width: f32) -> AnyElement {
                         let inside = over_peek(event.position, window_width);
                         let dragging = event.pressed_button.is_some() || cx.has_active_drag();
                         let changed = with_peek(&pointer_window, |p| {
-                            p.pointer_moved(inside, dragging, std::time::Instant::now())
+                            p.pointer_moved(inside, dragging, crate::sidebar::motion_clock::now())
                         });
                         if changed {
                             w.refresh();
@@ -3877,7 +3914,7 @@ pub fn strip_peek(c: &Chrome, window_width: f32) -> AnyElement {
                         }
                         let inside = over_peek(event.position, window_width);
                         let changed = with_peek(&release_window, |p| {
-                            p.pointer_moved(inside, false, std::time::Instant::now())
+                            p.pointer_moved(inside, false, crate::sidebar::motion_clock::now())
                         });
                         if changed {
                             w.refresh();
@@ -3931,6 +3968,7 @@ pub fn strip_peek(c: &Chrome, window_width: f32) -> AnyElement {
                     .bg(hsla(c.look.theme.window_tint[0]))
                     .shadow(crate::primitives::controls::panel_shadows(&p))
                     .occlude()
+                    .child(crate::content::web_slot::page_hole(12.))
                     .overflow_hidden()
                     .on_mouse_move(move |event, w, cx| {
                         if event.pressed_button.is_some() || cx.has_active_drag() {
@@ -3955,12 +3993,13 @@ pub fn strip_peek(c: &Chrome, window_width: f32) -> AnyElement {
                                 StripFrame {
                                     origin: PEEK_LEFT + PEEK_BORDER,
                                     width: window_width - 12.0 - PEEK_BORDER * 2.0,
-                                    left: 8.0,
+                                    left: PEEK_CONTROLS_LEFT + controls_room,
                                     right: 8.0,
                                     floating: true,
                                 },
                             )),
-                    ),
+                    )
+                    .children(controls),
             )
         })
         .into_any_element()
@@ -4040,8 +4079,14 @@ mod tests {
 
     #[test]
     fn the_strip_starts_after_the_window_buttons() {
-        assert_eq!(strip_left(false), 86.0);
-        assert_eq!(strip_left(true), 8.0);
+        assert_eq!(strip_left(false, false), 86.0);
+        assert_eq!(strip_left(false, true), 86.0);
+        assert_eq!(strip_left(true, false), 8.0);
+        assert!(
+            strip_left(true, true) >= full_screen_menu_right() + LIGHTS_GAP,
+            "a full-screen strip leaves the Menu its own room"
+        );
+        assert!(full_screen_menu_right() > 8.0);
         assert_eq!(strip_right(0.0), 84.0);
         assert_eq!(strip_right(130.0), 144.0);
     }

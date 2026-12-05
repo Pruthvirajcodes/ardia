@@ -109,6 +109,7 @@ pub enum HostCall {
     Pip(TabId),
     Cast(TabId),
     Share(TabId),
+    CopyScreenshot(TabId),
     Download {
         id: String,
         command: DownloadCommand,
@@ -284,7 +285,11 @@ pub struct Staged {
 #[derive(Default)]
 struct Recorded {
     tracks_page_slots: bool,
+    editing_pages: HashMap<TabId, Option<bool>>,
     page_slots: Vec<(TabId, ardia_engine::Rect)>,
+    page_holes: Vec<(TabId, ardia_engine::PageHole)>,
+    page_presses: std::collections::HashSet<WindowId>,
+    inert_pages: std::collections::HashSet<WindowId>,
     tab_pictures: HashMap<TabId, Arc<gpui::RenderImage>>,
     retired_tab_pictures: Vec<Arc<gpui::RenderImage>>,
     wanted_pictures: Vec<TabId>,
@@ -391,6 +396,38 @@ impl MockUiHost {
     #[cfg(test)]
     pub(crate) fn measured_page_slots(&self) -> Vec<(TabId, ardia_engine::Rect)> {
         self.recorded.lock().page_slots.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn measured_page_holes(&self) -> Vec<ardia_engine::PageHole> {
+        self.recorded
+            .lock()
+            .page_holes
+            .iter()
+            .map(|(_, hole)| *hole)
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn measured_page_holes_for(&self, tab: &TabId) -> Vec<ardia_engine::PageHole> {
+        self.recorded
+            .lock()
+            .page_holes
+            .iter()
+            .filter(|(cut, _)| cut == tab)
+            .map(|(_, hole)| *hole)
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_is_inert(&self, window: &WindowId) -> bool {
+        self.recorded.lock().inert_pages.contains(window)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn press_page(&self, window: &WindowId) {
+        self.recorded.lock().page_presses.insert(window.clone());
+        self.signal.emit(HostTopics::PAGE_PRESSED);
     }
 
     pub fn set_tab_picture(&self, tab: &TabId, picture: Arc<gpui::RenderImage>) {
@@ -725,6 +762,13 @@ impl MockUiHost {
 
     pub fn before_covers_settle(&self, run: impl FnOnce() + Send + 'static) {
         self.recorded.lock().before_covers_settle = Some(Box::new(run));
+    }
+
+    pub fn set_page_editing_text(&self, tab: &TabId, editing: Option<bool>) {
+        self.recorded
+            .lock()
+            .editing_pages
+            .insert(tab.clone(), editing);
     }
 
     pub fn set_native_views(
@@ -1349,6 +1393,15 @@ impl UiHost for MockUiHost {
         self.media.lock().shows_mini_player(&state, tab_id)
     }
 
+    fn page_editing_text(&self, tab_id: &TabId) -> Option<bool> {
+        self.recorded
+            .lock()
+            .editing_pages
+            .get(tab_id)
+            .copied()
+            .unwrap_or(Some(false))
+    }
+
     fn hover_player_waits_for_playback(&self, tab_id: &TabId) -> bool {
         let state = self.store.snapshot();
         self.media
@@ -1525,6 +1578,10 @@ impl UiHost for MockUiHost {
         self.record(HostCall::Share(tab));
     }
 
+    fn copy_screenshot(&self, tab: TabId) {
+        self.record(HostCall::CopyScreenshot(tab));
+    }
+
     #[cfg(test)]
     fn scrolled_down(&self, tab_id: &TabId) -> bool {
         self.recorded.lock().scrolled_down.contains(tab_id)
@@ -1551,8 +1608,28 @@ impl UiHost for MockUiHost {
         self.recorded.lock().tracks_page_slots
     }
 
-    fn page_slots(&self, _: WindowId, frames: Vec<(TabId, ardia_engine::Rect)>) {
-        self.recorded.lock().page_slots = frames;
+    fn take_page_press(&self, window: &WindowId) -> bool {
+        self.recorded.lock().page_presses.remove(window)
+    }
+
+    fn set_page_inert(&self, window: WindowId, inert: bool) {
+        let mut recorded = self.recorded.lock();
+        if inert {
+            recorded.inert_pages.insert(window);
+        } else {
+            recorded.inert_pages.remove(&window);
+        }
+    }
+
+    fn page_slots(
+        &self,
+        _: WindowId,
+        frames: Vec<(TabId, ardia_engine::Rect)>,
+        holes: Vec<(TabId, ardia_engine::PageHole)>,
+    ) {
+        let mut recorded = self.recorded.lock();
+        recorded.page_slots = frames;
+        recorded.page_holes = holes;
     }
 
     fn devtools_layout(

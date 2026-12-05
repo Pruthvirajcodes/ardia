@@ -185,6 +185,10 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
         fields: ["searches_forgotten"],
       },
       {
+        text: "In the same daily counts: how often Ardia read your history again to rebuild search suggestions, after a history change it couldn’t apply in place, such as deleting or clearing history, a visit arriving out of order, or a page title arriving late for an older visit. A count only, never what you visited",
+        fields: ["history_rereads"],
+      },
+      {
         text: "In the same daily counts, on Android with Material You: how often the tab switcher offered its Archive suggestion again when you came back from your Incognito tabs. Counts only",
         fields: ["archive_card_reoffers"],
       },
@@ -223,6 +227,10 @@ export const PHONE_WHATS_SENT: { title: string; items: SentItem[] }[] = [
       {
         text: "In the same daily counts: how often Ardia filled a synced password into its own page, directly or from its list of logins, how often you cancelled the face, fingerprint or passcode check before a fill or it failed, and how often a synced password couldn’t be opened, or couldn’t be set up or removed on this phone. Counts only, never which site, username, password or how often each one",
         fields: ["autofill_fills_suggestion", "autofill_fills_list", "autofill_auth_cancelled", "autofill_auth_failed", "passwords_open_failed", "passwords_store_failed"],
+      },
+      {
+        text: "In the same daily counts: how often Ardia offered to save or update a password after you signed in, how often you saved a new one, updated one or chose Never for that site, and how often a save couldn’t be written to sync. Counts only, never which site, username or password",
+        fields: ["passwords_save_offered", "passwords_saved", "passwords_updated", "passwords_save_never", "passwords_save_failed"],
       },
       {
         text: "In the same daily counts, on iPhone: how often Ardia opened with a different space’s colors, or light or dark, than the space you were in when you left it, before your space showed. Counts only, never which space or colors",

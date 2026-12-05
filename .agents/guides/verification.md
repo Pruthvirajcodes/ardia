@@ -18,6 +18,7 @@ open -g -n \
 Or directly: `<app>/Contents/MacOS/ardia --background --data-dir ~/scratch/data` (`--mock-engine` skips Chromium).
 
 - **`open -g` alone is not enough**: `ARDIA_BACKGROUND=1` makes the process `BackgroundOnly` and keeps all windows (including Chrome bubbles, PiP, sheets) at layer `-1000000` behind every other app. `lsappinfo front` must never show your PID.
+- **macOS hides a BackgroundOnly app**: on macOS 27, the system sends a `BackgroundOnly` (`Prohibited`) app a hide as soon as it orders its first window, which leaves every window `isVisible = NO`, `kCGWindowIsOnscreen = false` (and Chromium's widget stuck at `alpha = 0` waiting for a frame). The background guard in `crates/ardia-engine/src/macos/bridge.mm` answers that hide with `unhideWithoutActivation` unless the app itself asked to hide. If a hidden instance's window never reaches `CGWindowListCopyWindowInfo(.optionOnScreenOnly)`, check `NSApp.isHidden` before blaming the window code.
 - **Short private `ARDIA_DATA_DIR` under `~`**: `<data dir>/ArdiaControl.sock` fails silently above 100 bytes (`MAX_SOCKET_PATH`), leaving ~82 bytes for `ARDIA_DATA_DIR`. World-writable parent dirs (straight in `/tmp`) are refused too.
 - **Never copy a live profile without scrubbing it**: a copy of `~/Library/Application Support/com.ardia.browser` contains `Chromium/SingletonLock`, `SingletonSocket`, and `SingletonCookie` symlinks pointing at the live browser — launching on it talks to the live app. Delete `Chromium/Singleton*` and disable sync in the copy first.
 - **Never touch user state**: never touch the live profile, keychain, sync folder, general pasteboard (use a named pasteboard), `~/Downloads`, `~/Documents`, or `~/Desktop`. Never click a macOS permission dialog. Never register global extension shortcuts in test instances.
@@ -49,9 +50,20 @@ Use `cua-driver` (install/update via `ardia skills install --auto`) from the sta
   - `get_window_state` downscales by default — pass `"max_image_dimension": 0` for native 2x pixels. Window captures run ~180 ms apart (cannot catch 50–260 ms flashes; use in-app marks/tests for sub-frame glitches).
   - Video recording requires a persistent MCP bridge (`cua-driver mcp`); CLI one-shots return focus immediately after each command.
 
+Cross-machine lease handoffs must use the host's filesystem and process IDs. Agent sandboxes can have private `/tmp` and PID namespaces, so start queued producers on the host and verify the grant from the consuming machine before delegating GUI work.
+
+## System Accessibility Preferences
+
+For a system preference bridge, verify the actual macOS setting both before launch and while the app is running. A test that calls a GPUI setter or shell effect directly does not prove the bridge. Register the observer before reading the initial value so a change cannot fall between the snapshot and subscription. Prefer an idle test Mac for preference changes and restore its original settings after the run.
+
+On macOS 27, Reduce Motion is in `x-apple.systempreferences:com.apple.Accessibility-Settings.extension?Motion`; Increase Contrast is in the corresponding `?Display` pane. If no owner instance of System Settings is running, open an owned instance with `NSWorkspace.OpenConfiguration.activates = false` and `addsToRecentItems = false`. Use Cua Driver background AXPress on the named checkbox with a fresh snapshot token. Verify both getters from a fresh process and require the actual `NSWorkspace.accessibilityDisplayOptionsDidChangeNotification` from an independent observer. Private accessibility setters can change only their caller's cached state and are insufficient proof.
+
+Monitor application activation throughout. If Settings unexpectedly becomes frontmost, stop new test actions and report it; do not force focus back. Restore both original preference values and quit only the Settings instance the test started. Do not publish full Settings captures because its sidebar may contain an account name.
+
 ## Filming, Liquid Glass, and Locked-Screen Captures
 
 - **Keep hidden GPUI drawing**: covered windows stop drawing, so `screencapture -l <windowID> -o` returns a stale frame. Launch with `ARDIA_FRAME_TAP=<scratch>` alongside `ARDIA_BACKGROUND=1` to keep frames updating. Note: the tap MP4 itself has only GPUI's layer (missing webpage content and native glass); use WindowServer captures for shareable proof and inspect a decoded frame before sharing.
+- **Finish each capture before the next case**: record one short interaction, close the capture, and check its encoded frame count and decoded before/changed/settled frames against the input and setting records. Retain encoder stderr. Trace rows are not one-to-one with encoded images: captures can share a slot, and missed 60 fps slots repeat the latest capture, even if that capture was skipped at its original slot. A row's movie index can show an earlier image while its pixels appear at a later displayed time. Inspect decoded images and PTS rather than inferring pixels or timing from trace rows. Traces can continue after encoding fails, so rows beyond the movie's last encoded frame are not visual proof.
 - **Liquid Glass requires WindowServer / ScreenCaptureKit**: `devSnapshotWindow` and layer-mode `selfrec` drop Liquid Glass rims/bodies/shadows. Compare **key** windows (inactive `NSGlassEffectView` hides rim/alpha errors) over an identical borderless pattern backdrop placed directly below each window (`order(.below, relativeTo:)`), captured at native 2x resolution (`max_image_dimension: 0`).
 - **ScreenCaptureKit rules**:
   - Call `_ = NSApplication.shared` before creating `SCContentFilter(desktopIndependentWindow:)`.

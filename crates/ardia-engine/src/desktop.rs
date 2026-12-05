@@ -53,6 +53,7 @@ pub type Questions = Arc<dyn Fn(&Value) -> Option<Value> + Send + Sync>;
 pub const MAX_HOST_EVENT_BYTES: usize = 4 * 1024 * 1024;
 pub const PENDING_CONFIRMATION_LIMIT: usize = 16;
 pub const WAITING_CONFIRMATION_LIMIT: usize = 256;
+const ANSWERED_CONFIRMATION_MEMORY: usize = 64;
 pub const MAX_PROMPT_EVENT_BYTES: usize = 64 * 1024;
 pub const MAX_OFFER_EVENT_BYTES: usize = 2 * 1024 * 1024 + 64 * 1024;
 
@@ -746,6 +747,7 @@ struct DesktopTab {
     frame_request: u64,
     pending_frame: Option<Rect>,
     slot_frame: Option<Rect>,
+    slot_holes: Vec<PageHole>,
     opener: Option<EngineTabId>,
     disposition: String,
     host_documents: u64,
@@ -969,6 +971,7 @@ struct DesktopShared {
     policy: RwLock<Arc<dyn HostPolicy>>,
     state: Mutex<DesktopState>,
     waiting_confirmations: Mutex<std::collections::VecDeque<EngineEvent>>,
+    answered_confirmations: Mutex<std::collections::VecDeque<u64>>,
     rejected: AtomicU64,
 }
 
@@ -1234,6 +1237,9 @@ impl DesktopShared {
             return self.reject("a bridge event naming a tab with another window or profile");
         }
         match decode_bridge_value(&Value::Object(event)) {
+            Some(decoded) if confirmation && self.was_answered(&decoded) => {
+                self.reject("a download confirmation the app already answered");
+            }
             Some(decoded) if confirmation && self.must_wait_for_a_slot(&decoded) => {
                 self.hold_confirmation(decoded);
             }
@@ -1243,6 +1249,19 @@ impl DesktopShared {
             }
             None => self.reject("a bridge event its decoder refused"),
         }
+    }
+
+    fn was_answered(&self, event: &EngineEvent) -> bool {
+        matches!(event, EngineEvent::ConfirmCloseWithDownloads { request, .. }
+            if self.answered_confirmations.lock().contains(request))
+    }
+
+    fn note_answered_confirmation(&self, request: u64) {
+        let mut answered = self.answered_confirmations.lock();
+        if answered.len() >= ANSWERED_CONFIRMATION_MEMORY {
+            answered.pop_front();
+        }
+        answered.push_back(request);
     }
 
     fn must_wait_for_a_slot(&self, event: &EngineEvent) -> bool {
@@ -1781,10 +1800,26 @@ fn show_args(key: &str, frame: Option<Rect>) -> Value {
     args
 }
 
-fn slot_args(key: &str, frame: Option<Rect>) -> Value {
+fn slot_args(key: &str, frame: Option<Rect>, holes: &[PageHole]) -> Value {
     let mut args = show_args(key, frame);
     if frame.is_some() {
         args["unit"] = json!("px");
+        let cut: Vec<Value> = holes
+            .iter()
+            .filter(|hole| hole.is_valid())
+            .map(|hole| {
+                json!([
+                    hole.frame.x,
+                    hole.frame.y,
+                    hole.frame.width,
+                    hole.frame.height,
+                    hole.radius
+                ])
+            })
+            .collect();
+        if !cut.is_empty() {
+            args["holes"] = Value::Array(cut);
+        }
     }
     args
 }
@@ -1800,6 +1835,7 @@ impl<T: DesktopTransport> DesktopEngine<T> {
             policy: RwLock::new(Arc::new(DefaultPolicy::new())),
             state: Mutex::new(DesktopState::default()),
             waiting_confirmations: Mutex::new(std::collections::VecDeque::new()),
+            answered_confirmations: Mutex::new(std::collections::VecDeque::new()),
             rejected: AtomicU64::new(0),
         });
         let weak: Weak<DesktopShared> = Arc::downgrade(&shared);
@@ -2208,7 +2244,7 @@ impl<T: DesktopTransport> DesktopEngine<T> {
             state.tabs.get(&tab).and_then(|entry| {
                 entry
                     .slot_frame
-                    .map(|frame| slot_args(key, Some(frame)))
+                    .map(|frame| slot_args(key, Some(frame), &entry.slot_holes))
                     .or_else(|| entry.frame.map(|frame| show_args(key, Some(frame))))
             })
         };
@@ -2259,6 +2295,7 @@ impl<T: DesktopTransport> DesktopEngine<T> {
             }
         }
         self.shared.bus.settle_prompt(&prompt);
+        self.shared.note_answered_confirmation(request);
         self.shared.release_waiting_confirmations();
         Ok(())
     }
@@ -2782,6 +2819,7 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
             if let Some(entry) = state.tabs.get_mut(&tab) {
                 entry.window = Some(window);
                 entry.slot_frame = None;
+                entry.slot_holes.clear();
             }
             state.request_visibility(tab, false);
             if let Some(entry) = state.windows.get_mut(&window) {
@@ -3118,6 +3156,7 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
         window: EngineWindowId,
         tab: EngineTabId,
         frame: Option<Rect>,
+        holes: &[PageHole],
     ) -> EngineResult<()> {
         self.on_owner()?;
         if frame.is_some_and(|frame| !frame.is_valid() || frame.width <= 0.0 || frame.height <= 0.0)
@@ -3134,7 +3173,7 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
             }
             (entry.key.clone(), state.window(window)?.native)
         };
-        let answer = self.sync("tab.show", slot_args(&key, frame), native)?;
+        let answer = self.sync("tab.show", slot_args(&key, frame, holes), native)?;
         acknowledged("tab.show", &answer)?;
         let mut state = self.shared.state.lock();
         if let Some(entry) = state
@@ -3143,6 +3182,11 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
             .filter(|entry| entry.window == Some(window))
         {
             entry.slot_frame = frame;
+            entry.slot_holes = if frame.is_some() {
+                holes.to_vec()
+            } else {
+                Vec::new()
+            };
         }
         if frame.is_none()
             && let Some(window) = state.windows.get_mut(&window)
@@ -3621,7 +3665,7 @@ mod tests {
         ];
         let events = engine.subscribe();
         for (tab, frame) in frames {
-            engine.set_tab_slot(window, tab, Some(frame)).unwrap();
+            engine.set_tab_slot(window, tab, Some(frame), &[]).unwrap();
         }
         assert!(
             !events
@@ -3639,15 +3683,53 @@ mod tests {
         };
         assert_eq!(
             shows(),
-            frames.map(|(tab, frame)| slot_args(&key_of(&engine, tab), Some(frame)))
+            frames.map(|(tab, frame)| slot_args(&key_of(&engine, tab), Some(frame), &[]))
         );
         assert_eq!(shows()[0]["unit"], json!("px"));
+        assert!(shows()[0].get("holes").is_none());
         engine.activate_tab(window, right).unwrap();
         assert_eq!(shows().len(), 2);
-        engine.set_tab_slot(window, left, None).unwrap();
+        engine.set_tab_slot(window, left, None, &[]).unwrap();
         assert_eq!(
             shows().last(),
             Some(&json!({"key": key_of(&engine, left), "visible": false}))
+        );
+    }
+
+    #[test]
+    fn desktop_page_slots_cut_holes_for_ui_drawn_over_the_page() {
+        let (engine, host, window, profile) = desktop();
+        let tab = open(&engine, window, profile, true);
+        let frame = Rect::new(189.0, 62.0, 800.0, 601.0);
+        let menu = PageHole::new(Rect::new(170.0, 300.0, 240.0, 320.0), 12.0);
+        let bar = PageHole::new(Rect::new(300.0, 120.0, 600.0, 48.0), 0.0);
+        let empty = PageHole::new(Rect::new(10.0, 10.0, 0.0, 40.0), 0.0);
+        let broken = PageHole::new(Rect::new(f64::NAN, 10.0, 20.0, 40.0), 0.0);
+        engine
+            .set_tab_slot(window, tab, Some(frame), &[menu, empty, broken, bar])
+            .unwrap();
+        let last_show = || {
+            host.calls
+                .lock()
+                .iter()
+                .rev()
+                .find(|(verb, _, _)| verb == "tab.show")
+                .map(|(_, args, _)| args.clone())
+                .unwrap()
+        };
+        let shown = last_show();
+        assert_eq!(shown["unit"], json!("px"));
+        assert_eq!(
+            shown["holes"],
+            json!([
+                [170.0, 300.0, 240.0, 320.0, 12.0],
+                [300.0, 120.0, 600.0, 48.0, 0.0]
+            ])
+        );
+        engine.set_tab_slot(window, tab, None, &[menu]).unwrap();
+        assert_eq!(
+            last_show(),
+            json!({"key": key_of(&engine, tab), "visible": false})
         );
     }
 
@@ -4647,6 +4729,23 @@ mod tests {
             "an answered confirmation isn't answered twice"
         );
         assert_eq!(engine.rejected_host_input(), 1);
+        engine.resolve_close_with_downloads(7, true).unwrap();
+        confirm(1 << 40);
+        assert!(
+            events.drain().is_empty(),
+            "a confirmation sent again after its answer isn't asked again"
+        );
+        assert_eq!(engine.rejected_host_input(), 2);
+        confirm(8);
+        assert_eq!(
+            events.drain(),
+            vec![EngineEvent::ConfirmCloseWithDownloads {
+                window,
+                count: 1,
+                request: 8
+            }],
+            "nor does it hold a slot from the next one"
+        );
     }
 
     #[test]

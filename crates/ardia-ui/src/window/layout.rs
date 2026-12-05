@@ -67,6 +67,7 @@ pub struct ChromeLayout {
     pub toolbar: f32,
     pub strip: Option<Rect>,
     pub lights: Option<[f32; 2]>,
+    pub controls: Option<[f32; 2]>,
     pub peek: Option<Rect>,
     pub edge_band: f32,
     pub resize: Option<Rect>,
@@ -119,8 +120,22 @@ impl ChromeLayout {
         (1.0 - (peek.x - rest).abs() / travel).clamp(0.0, 1.0)
     }
 
+    pub fn floating_band(&self) -> Option<Rect> {
+        let peek = self.peek?;
+        Some(if self.trailing {
+            let left = peek.x.min(self.width);
+            Rect::new(left, 0.0, (self.width - left).max(0.0), self.height)
+        } else {
+            Rect::new(0.0, 0.0, peek.right().max(0.0), self.height)
+        })
+    }
+
     pub fn sidebar_shows_address(&self) -> bool {
         self.layout == EffectiveLayout::ArcSidebar
+    }
+
+    pub fn shown_sidebar(&self) -> Option<Rect> {
+        self.sidebar.or(self.peek)
     }
 
     pub fn shows_strip_peek(&self, page_full_screen: bool) -> bool {
@@ -163,6 +178,7 @@ pub fn chrome_layout(input: LayoutInput) -> ChromeLayout {
     out.strip = None;
     out.sidebar = None;
     out.lights = None;
+    out.controls = None;
     out
 }
 
@@ -216,6 +232,7 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
             lights: strip
                 .filter(|_| !input.full_screen)
                 .map(|_| lights::TOP_STRIP_CENTER),
+            controls: strip.map(|_| lights::TOP_STRIP_CENTER),
             peek: None,
             edge_band: frame.edge_watch_band(),
             resize: None,
@@ -278,9 +295,9 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
                 (rect.h - sidebar::HEADER).max(0.0),
             )
         });
-    let visible_lights = light_spot.filter(|spot| {
-        !input.full_screen && spot[0] > -lights::REACH && spot[0] < width + lights::REACH
-    });
+    let reachable_spot =
+        light_spot.filter(|spot| spot[0] > -lights::REACH && spot[0] < width + lights::REACH);
+    let visible_lights = reachable_spot.filter(|_| !input.full_screen);
     ChromeLayout {
         layout: input.layout,
         width,
@@ -297,6 +314,7 @@ fn docked_layout(input: LayoutInput) -> ChromeLayout {
         toolbar: if arc { 0.0 } else { row.height },
         strip: None,
         lights: visible_lights,
+        controls: reachable_spot,
         peek: peek_rect,
         edge_band: frame.edge_watch_band(),
         resize,
@@ -432,6 +450,25 @@ pub fn little_ardia_frame_drag_rects(
 }
 
 #[cfg(test)]
+pub(crate) fn floating_for_tests(trailing: bool, peek: f32) -> ChromeLayout {
+    chrome_layout(LayoutInput {
+        width: 1360.0,
+        height: 860.0,
+        layout: EffectiveLayout::ArcSidebar,
+        inset: 8.0,
+        sidebar_width: 190.0,
+        trailing,
+        dock: 0.0,
+        peek,
+        compact: false,
+        full_screen: false,
+        page_full_screen: false,
+        has_sidebar: true,
+        field_hidden: false,
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -475,9 +512,24 @@ mod tests {
         assert_eq!(layout.header, 46.0);
         assert_eq!(layout.first_row_top, 54.0);
         assert_eq!(layout.lights, Some([25.0, 30.0]));
+        assert_eq!(layout.controls, layout.lights);
         assert_eq!(layout.sidebar, Some(Rect::new(0.0, 0.0, 190.0, 949.0)));
         assert!(layout.resize.is_some());
         assert_eq!(layout.page().y, 50.0);
+        let mut full = input(EffectiveLayout::Sidebar, 9.0);
+        full.full_screen = true;
+        let full = chrome_layout(full);
+        assert_eq!(full.lights, None, "full screen hides the traffic lights");
+        assert_eq!(
+            full.controls,
+            Some([25.0, 30.0]),
+            "full screen keeps the window controls' spot for the menu"
+        );
+        let mut strip = input(EffectiveLayout::TopStrip, 9.0);
+        strip.full_screen = true;
+        let strip = chrome_layout(strip);
+        assert_eq!(strip.lights, None);
+        assert_eq!(strip.controls, Some(lights::TOP_STRIP_CENTER));
     }
 
     #[test]

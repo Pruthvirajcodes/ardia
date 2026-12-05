@@ -1,3 +1,4 @@
+pub mod app_menu;
 pub mod away_title;
 pub mod clean_up_upsell;
 pub mod clear_divider;
@@ -11,6 +12,7 @@ pub mod folders;
 pub mod footer;
 pub mod group_list;
 pub mod header;
+pub mod header_room;
 pub mod hover_card;
 pub mod icon_picker;
 pub mod list_motion;
@@ -2003,6 +2005,7 @@ pub fn floating_sidebar(
     rect: Rect,
     window_active: bool,
     keep_vibrancy_active: bool,
+    window_controls: Vec<AnyElement>,
 ) -> AnyElement {
     drag::note_sidebar(c.window.id.as_str(), Some((rect.x, rect.w)));
     let radius = c.layout.frame.peek.radius;
@@ -2032,6 +2035,7 @@ pub fn floating_sidebar(
         .h(px(rect.h))
         .rounded(px(radius))
         .occlude()
+        .child(crate::content::web_slot::page_hole(radius))
         .shadow(vec![crate::primitives::controls::shadow(
             gpui::black().opacity(c.look.theme.roles.panel_shadow_opacity),
             PEEK_SHADOW_Y,
@@ -2039,6 +2043,7 @@ pub fn floating_sidebar(
         )])
         .when(fades, |this| this.opacity(shown).opacity_group())
         .on_hover(move |hovered, window, cx| emit.send(Msg::PeekHover(*hovered), window, cx))
+        .on_drop::<crate::bookmarks_bar::BarDrag>(crate::bookmarks_bar::drop_on_floating_sidebar(c))
         .child(
             gpui::visual_effect(backdrop.material)
                 .id("peek-sidebar-backdrop")
@@ -2063,6 +2068,7 @@ pub fn floating_sidebar(
                     c.look.theme.roles.panel_border,
                 )),
         )
+        .children(window_controls)
         .into_any_element()
 }
 

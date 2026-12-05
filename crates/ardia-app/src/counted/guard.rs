@@ -234,7 +234,6 @@ const REVIEWED: &[(&str, &str)] = &[
     ("webkit/page.rs fallback_find block", "no-telemetry"),
     ("webkit/page.rs fallback_find block", "no-telemetry"),
     ("webkit/page.rs find block", "no-telemetry"),
-    ("webkit/page_safety.rs show_next_dialog block", "per-event"),
     (
         "webkit/site_data/native.rs all_cookies block",
         "no-telemetry",
@@ -272,6 +271,8 @@ const QUEUE_REASONS: &[&str] = &[
 ];
 
 const REVIEWED_QUEUES: &[(&str, &str)] = &[
+    ("app_link_tabs.rs notes", "no-telemetry"),
+    ("app_link_tabs.rs openings", "no-telemetry"),
     ("capture/save.rs items", "data"),
     ("control_doorbell.rs queued", "token-captured"),
     ("control_events.rs queues", "data"),

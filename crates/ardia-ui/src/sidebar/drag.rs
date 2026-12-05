@@ -280,12 +280,10 @@ pub struct DragState {
     pub tiles_floor: f32,
     pub list_top: Option<f32>,
     pub pinned_tail: Option<f32>,
-    pub group_from_pins: bool,
     pub pin_zone: bool,
     pub tile_target: Option<f32>,
     pub pin_gap: Option<drag_motion::Slide>,
     pub sidebar_px: Option<(f32, f32)>,
-    pub sidebar_shown_px: Option<(f32, f32)>,
     pub lanes: Option<LaneTables>,
     pub scroll: Option<gpui::ScrollHandle>,
     pub scroll_base: f32,
@@ -603,7 +601,6 @@ pub fn end(window: &str) {
     with_drag(window, |s| {
         *s = DragState {
             sidebar_px: s.sidebar_px,
-            sidebar_shown_px: s.sidebar_shown_px,
             ..DragState::default()
         }
     });
@@ -615,7 +612,7 @@ pub fn cancel(window: &str, win: &mut Window, cx: &mut App) -> bool {
     let Some(tab) = state.dragging.clone() else {
         return false;
     };
-    settle_after(window, &tab, &state, true);
+    settle_after(window, &tab, &state, true, None);
     end(window);
     cx.stop_active_drag(win);
     true
@@ -694,7 +691,6 @@ pub fn begin(
     with_drag(window, |s| {
         *s = DragState {
             sidebar_px: s.sidebar_px,
-            sidebar_shown_px: s.sidebar_shown_px,
             dragging: Some(tab.clone()),
             kind: Some(kind),
             order: drops.order.clone(),
@@ -941,11 +937,13 @@ fn lift(window: &str, s: &mut DragState) {
     let edge = |which| {
         page.as_deref()
             .and_then(|p| crate::sidebar::list_motion::section_edge(window, p, which))
+            .map(|at| match block_top {
+                Some(block) if at > block => (at - height).max(block),
+                _ => at,
+            })
     };
     s.list_top = edge(crate::sidebar::list_motion::SectionEdge::ListTop);
     s.pinned_tail = edge(crate::sidebar::list_motion::SectionEdge::PinnedTail);
-    s.group_from_pins = s.kind == Some(DragKind::Group)
-        && block_top.is_some_and(|top| s.list_top.is_some_and(|list_top| top < list_top));
     if let Some(list_top) = s.list_top {
         for f in frames.iter_mut().chain(source.as_mut()) {
             f.pinned_section = f.top < list_top;
@@ -1279,8 +1277,7 @@ pub fn retarget(window: &str, win: &mut Window, cx: &mut App) -> bool {
                             y,
                             m,
                             pinned,
-                            (pinned && !s.group_from_pins)
-                                .then_some(list_top - PIN_ZONE_HYSTERESIS),
+                            pinned.then_some(list_top - PIN_ZONE_HYSTERESIS),
                         )
                     }
                     None => aim_rows(&frames, source.as_ref(), s.gap.as_ref(), y, m),
@@ -1596,7 +1593,7 @@ impl RowTarget {
             window: c.window.id.as_str().to_owned(),
             emit: c.emit.clone(),
             tab: tab.id.clone(),
-            sidebar: c.layout.sidebar.or(c.layout.peek).map(|r| (r.x, r.w)),
+            sidebar: c.layout.shown_sidebar().map(|r| (r.x, r.w)),
             splits: tab.pin.is_none() && c.state.split_of(tab.id.as_str()).is_none(),
         }
     }
@@ -1606,7 +1603,7 @@ impl RowTarget {
             window: c.window.id.as_str().to_owned(),
             emit: c.emit.clone(),
             tab: key.clone(),
-            sidebar: c.layout.sidebar.or(c.layout.peek).map(|r| (r.x, r.w)),
+            sidebar: c.layout.shown_sidebar().map(|r| (r.x, r.w)),
             splits: false,
         }
     }
@@ -1617,23 +1614,6 @@ impl RowTarget {
         point_moved(&self.window, pointer, win, cx);
         aim_edge(&self.window, &self.emit, self.sidebar, pointer, win, cx);
     }
-}
-
-pub fn over_sidebar(window: &str, x: f32) -> bool {
-    let scale = crate::scale::current();
-    with_drag(window, |s| {
-        s.dragging.is_some()
-            && s.sidebar_shown_px.is_some_and(|(left, width)| {
-                let x = x * scale;
-                x >= left && x <= left + width
-            })
-    })
-}
-
-pub fn note_sidebar_shown(window: &str, sidebar: Option<(f32, f32)>) {
-    let scale = crate::scale::current();
-    let shown = sidebar.map(|(x, w)| (x * scale, w * scale));
-    with_drag(window, |s| s.sidebar_shown_px = shown);
 }
 
 pub fn note_sidebar(window: &str, sidebar: Option<(f32, f32)>) {
@@ -2076,7 +2056,17 @@ impl DropContext {
                         &tables.3,
                     );
                 }
-                drag_motion::note_order(&key.4, &tables.3);
+                drag_motion::note_order(
+                    &key.4,
+                    &tables.3,
+                    &DropLanes {
+                        order: tables.3.clone(),
+                        pins: tables.0.clone(),
+                        groups: tables.1.clone(),
+                        splits: tables.4.clone(),
+                        folded: tables.5.clone(),
+                    },
+                );
                 DROP_TABLES.with(|cell| *cell.borrow_mut() = Some((key, tables.clone())));
                 tables
             }
@@ -2329,7 +2319,18 @@ impl DropContext {
                 crate::press_telemetry::note_split_joined_lane(pinned);
             }
         }
-        settle_after(&self.window, drag.dragged(), &state, unchanged);
+        let home_page = state
+            .page
+            .as_ref()
+            .is_none_or(|p| Some(p) == state.home.as_ref());
+        let lanes = (self.current && home_page).then(|| DropLanes {
+            order: self.order.clone(),
+            pins: self.pins.clone(),
+            groups: self.groups.clone(),
+            splits: self.splits.clone(),
+            folded: self.folded.clone(),
+        });
+        settle_after(&self.window, drag.dragged(), &state, unchanged, lanes);
         for msg in messages {
             self.emit.send(msg, win, cx);
         }
@@ -2814,9 +2815,7 @@ fn note_drop_counts(state: &DragState, messages: &[Msg]) {
         Some(spot @ (DropSpot::BeforeRow(key) | DropSpot::AfterRow(key)))
             if !messages.is_empty() =>
         {
-            let tab_before = matches!(spot, DropSpot::BeforeRow(_))
-                && state.group.is_none()
-                && state.folder.is_none();
+            let plain_tab = state.group.is_none() && state.folder.is_none();
             match state
                 .lanes
                 .as_ref()
@@ -2824,8 +2823,11 @@ fn note_drop_counts(state: &DragState, messages: &[Msg]) {
                 .map(|head| head.collapsed)
             {
                 Some(true) => ardia_telemetry::counts::count("tab_drops_beside_folded_group"),
-                Some(false) if tab_before => {
+                Some(false) if plain_tab && matches!(spot, DropSpot::BeforeRow(_)) => {
                     ardia_telemetry::counts::count("tab_drops_before_open_group")
+                }
+                Some(false) if plain_tab && matches!(spot, DropSpot::AfterRow(_)) => {
+                    ardia_telemetry::counts::count("tab_drops_after_open_group")
                 }
                 _ => {}
             }
@@ -3049,7 +3051,13 @@ pub fn group_drop_place(
     })
 }
 
-pub fn settle_after(window: &str, tab: &TabId, state: &DragState, cancel: bool) {
+pub fn settle_after(
+    window: &str,
+    tab: &TabId,
+    state: &DragState,
+    cancel: bool,
+    lanes: Option<DropLanes>,
+) {
     if !state.lifted {
         return;
     }
@@ -3084,23 +3092,37 @@ pub fn settle_after(window: &str, tab: &TabId, state: &DragState, cancel: bool) 
     };
     let shift = state.scrolled();
     let to = to.map(|at| point(at.x, at.y + shift));
-    let landing = match (to, state.pointer, state.ghost.as_ref()) {
-        (Some(to), Some(pointer), Some(ghost))
+    let landing = match (state.pointer, state.ghost.as_ref()) {
+        (Some(pointer), Some(ghost))
             if state.kind != Some(DragKind::Tile)
-                && (state.kind == Some(DragKind::Row) || rows) =>
+                && (state.kind == Some(DragKind::Row) || rows)
+                && (to.is_some() || (rows && lanes.is_some())) =>
         {
+            let from = {
+                let (dx, dy) = ghost.landing_shift();
+                let scale = crate::scale::current();
+                point(
+                    f32::from(pointer.x - state.grab.x) + dx * scale,
+                    f32::from(pointer.y - state.grab.y) + dy * scale,
+                )
+            };
             Some(drag_motion::Landing {
                 ghost: ghost.clone(),
-                from: {
-                    let (dx, dy) = ghost.landing_shift();
-                    let scale = crate::scale::current();
-                    point(
-                        f32::from(pointer.x - state.grab.x) + dx * scale,
-                        f32::from(pointer.y - state.grab.y) + dy * scale,
-                    )
-                },
-                to,
+                from,
+                to: to.unwrap_or(from),
                 since: now,
+                row: rows.then(|| {
+                    state
+                        .group
+                        .as_ref()
+                        .map(drag_motion::group_row_key)
+                        .or_else(|| state.source.as_ref().map(|f| f.tab.clone()))
+                        .unwrap_or_else(|| tab.clone())
+                }),
+                dropped_pass: crate::sidebar::list_motion::pass(window),
+                followed: false,
+                guessed: to.is_none(),
+                placed: false,
             })
         }
         _ => None,
@@ -3111,13 +3133,24 @@ pub fn settle_after(window: &str, tab: &TabId, state: &DragState, cancel: bool) 
             source: tab.clone(),
             room,
             order: state.order.clone(),
+            lanes: lanes.map(Rc::new),
             since: now,
+            released_pass: None,
             released: state.kind == Some(DragKind::Tile),
             until_landed: cancel || landing.is_some(),
             landing,
             group: state.group.clone(),
         },
     );
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DropLanes {
+    pub order: Rc<Vec<TabId>>,
+    pub pins: Rc<HashMap<TabId, Option<TabPin>>>,
+    pub groups: Rc<HashMap<TabId, GroupId>>,
+    pub splits: SplitRows,
+    pub folded: FoldedHeads,
 }
 
 fn pinned_tail_slot(state: &DragState) -> Option<Point<f32>> {
@@ -3795,7 +3828,7 @@ impl Drop for GhostView {
             _ => false,
         };
         if let Some(tab) = state.dragging.as_ref().filter(|_| inside) {
-            settle_after(&self.ghost.window, tab, &state, true);
+            settle_after(&self.ghost.window, tab, &state, true, None);
         }
         end(&self.ghost.window);
     }
@@ -3869,6 +3902,7 @@ pub fn ghost_face(
             div()
                 .size_full()
                 .rounded(px(radius))
+                .when(tile, |d| d.continuous_corners())
                 .opacity(GHOST_OPACITY)
                 .bg(ghost.fill)
                 .border(px(0.5))
@@ -4215,7 +4249,7 @@ pub fn edge_fade(edge: Edge) -> Vec<(f32, f32)> {
 
 pub fn edge_glow(c: &Chrome) -> Option<AnyElement> {
     let edge = with_drag(c.window.id.as_str(), |s| s.edge)?;
-    let rect = c.layout.sidebar.or(c.layout.peek)?;
+    let rect = c.layout.shown_sidebar()?;
     let color = row_look::tokens_of(c).edge_glow;
     let fade = edge_fade(edge);
     let x = match edge {
@@ -4280,7 +4314,7 @@ pub fn pin_field_zone(c: &Chrome) -> Option<AnyElement> {
     }
     let tokens = row_look::tokens_of(c);
     let emit = c.emit.clone();
-    let sidebar = c.layout.sidebar.or(c.layout.peek).map(|r| (r.x, r.w));
+    let sidebar = c.layout.shown_sidebar().map(|r| (r.x, r.w));
     let drops = DropContext::new(c);
     Some(
         div()
@@ -4397,7 +4431,7 @@ pub fn pin_slot_overlay(c: &Chrome) -> Option<AnyElement> {
     };
     let tokens = row_look::tokens_of(c);
     let emit = c.emit.clone();
-    let sidebar_rect = c.layout.sidebar.or(c.layout.peek).map(|r| (r.x, r.w));
+    let sidebar_rect = c.layout.shown_sidebar().map(|r| (r.x, r.w));
     let drops = DropContext::new(c);
     Some(
         div()
