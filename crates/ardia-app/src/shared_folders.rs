@@ -16,7 +16,17 @@ use parking_lot::{Condvar, Mutex};
 use serde_json::{Map, Value, json};
 
 use crate::coordinator::AppCoordinator;
+#[cfg(unix)]
 use crate::file_coordination::Writing;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::{
+    Dir, delete_link, move_entry, open_root, parent_of, remove_empty_directory, write_link,
+};
+#[cfg(windows)]
+pub use windows::{create, discard, resolve};
 
 pub const DOC: &str = "shared-folders.json";
 pub const DOC_VERSION: u64 = 1;
@@ -31,6 +41,7 @@ const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_ENTRIES: usize = 20_000;
 const MAX_SCAN_BYTES: usize = 32 * 1024 * 1024;
 const PLACEHOLDER: &str = ".icloud";
+#[cfg(unix)]
 const SYSTEM_FOLDERS: [&str; 20] = [
     "/",
     "/System",
@@ -94,7 +105,7 @@ fn last_component(path: &str) -> String {
         .map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn errno_text(code: i32) -> String {
     std::io::Error::from_raw_os_error(code)
         .to_string()
@@ -107,6 +118,18 @@ fn errno_text(code: i32) -> String {
 #[cfg(unix)]
 fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn listing_error() -> i32 {
+    errno()
+}
+
+#[cfg(windows)]
+fn listing_error() -> i32 {
+    std::io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or_default()
 }
 
 #[cfg(unix)]
@@ -172,6 +195,18 @@ impl Dir {
         } else {
             Err(errno())
         }
+    }
+
+    fn entry_size(&self, name: &str) -> usize {
+        self.info(name).map_or(0, |i| i.st_size as usize)
+    }
+
+    fn create_child(&self, name: &str) -> Result<(), String> {
+        let name = c(name).ok_or_else(|| OUTSIDE.to_owned())?;
+        if unsafe { libc::mkdirat(self.fd, name.as_ptr(), 0o755) } != 0 && errno() != libc::EEXIST {
+            return Err(errno_text(errno()));
+        }
+        Ok(())
     }
 
     fn kind(&self, name: &str) -> Kind {
@@ -252,24 +287,25 @@ impl Dir {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 enum Kind {
     File,
     Directory,
     Symlink,
+    #[cfg(unix)]
     Other,
     Missing,
     Blocked,
 }
 
 #[derive(Default)]
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct Budget {
     entries: usize,
     bytes: usize,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Budget {
     fn exceeded(&self) -> bool {
         self.entries > MAX_ENTRIES || self.bytes > MAX_SCAN_BYTES
@@ -488,14 +524,14 @@ fn open_root(root: &str, identity: Option<Identity>) -> Result<Dir, Listing> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn is_link_name(name: &str) -> bool {
     Path::new(name)
         .extension()
         .is_some_and(|e| e.to_string_lossy().to_lowercase() == "webloc")
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn waiting_for(path: &Path, ubiquity: &dyn crate::sync_engine::vault::Ubiquity) -> bool {
     if ubiquity.downloading(path) {
         ubiquity.start_download(path);
@@ -504,7 +540,7 @@ fn waiting_for(path: &Path, ubiquity: &dyn crate::sync_engine::vault::Ubiquity) 
     false
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn plist_text(data: &[u8]) -> Option<String> {
     if data.starts_with(b"bplist") {
         return binary_plist_as_xml(data);
@@ -529,12 +565,12 @@ fn binary_plist_as_xml(data: &[u8]) -> Option<String> {
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 fn binary_plist_as_xml(_data: &[u8]) -> Option<String> {
     None
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn exceeded_level() -> RemoteLevel {
     RemoteLevel {
         entries: Vec::new(),
@@ -543,7 +579,7 @@ fn exceeded_level() -> RemoteLevel {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn level(
     dir: &Dir,
     depth: usize,
@@ -552,7 +588,10 @@ fn level(
 ) -> Result<RemoteLevel, String> {
     let dir_name = last_component(&dir.path.to_string_lossy());
     let Some(mut names) = dir.names(Some(budget), usize::MAX) else {
-        return Err(format!("Can’t read “{dir_name}”: {}", errno_text(errno())));
+        return Err(format!(
+            "Can’t read “{dir_name}”: {}",
+            errno_text(listing_error())
+        ));
     };
     if budget.exceeded() {
         return Ok(exceeded_level());
@@ -632,7 +671,7 @@ fn level(
                 }
             }
             Kind::File if is_link_name(&name) => {
-                let size = dir.info(&name).map_or(0, |i| i.st_size as usize);
+                let size = dir.entry_size(&name);
                 if size > MAX_LINK_BYTES {
                     entries.push(RemoteEntry::Held {
                         file: name,
@@ -685,7 +724,7 @@ fn level(
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn is_package(path: &Path) -> bool {
     path.extension().is_some_and(|e| {
         matches!(
@@ -695,7 +734,7 @@ fn is_package(path: &Path) -> bool {
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn read(
     root: &str,
     identity: Option<Identity>,
@@ -717,10 +756,10 @@ pub fn read(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const OUTSIDE: &str = "A folder change pointed outside the shared folder.";
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn parts(path: &str) -> Option<Vec<String>> {
     let parts: Vec<String> = path
         .split('/')
@@ -756,7 +795,7 @@ fn parent_of(parts: &[String], root: &Dir) -> Result<Option<Dir>, String> {
     Ok(Some(current))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn link_url(dir: &Dir, name: &str) -> Option<String> {
     let data = dir.bounded_read(name, MAX_LINK_BYTES)?;
     sf::parse_webloc(&plist_text(&data)?)
@@ -846,10 +885,9 @@ fn write_link(
     result
 }
 
-#[cfg(unix)]
 const TIMED_OUT: &str = "\u{1}timed out";
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn coordinated_read(path: &Path, body: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
     crate::file_coordination::read(path, body).ok().flatten()
 }
@@ -1002,7 +1040,7 @@ fn remove_empty_directory(parent: &Dir, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn apply_op(
     op: &FolderOp,
     root: &Dir,
@@ -1071,12 +1109,7 @@ fn apply_op(
             match folder.kind(&name) {
                 Kind::Directory => Ok(None),
                 Kind::Missing => {
-                    let name_c = c(&name).ok_or_else(|| OUTSIDE.to_owned())?;
-                    if unsafe { libc::mkdirat(folder.fd, name_c.as_ptr(), 0o755) } != 0
-                        && errno() != libc::EEXIST
-                    {
-                        return Err(errno_text(errno()));
-                    }
+                    folder.create_child(&name)?;
                     Ok((folder.kind(&name) != Kind::Directory).then(|| path.clone()))
                 }
                 _ => Ok(Some(path.clone())),
@@ -1091,7 +1124,7 @@ fn apply_op(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn apply(
     root: &str,
     identity: Option<Identity>,
@@ -1120,52 +1153,6 @@ pub fn apply(
         }
     }
     Ok(conflicts)
-}
-
-#[cfg(not(unix))]
-const UNSUPPORTED: &str = "Shared folders need Ardia on macOS or Linux for now.";
-
-#[cfg(not(unix))]
-pub fn resolve(path: &str) -> Result<Resolved, FolderError> {
-    let _ = path;
-    Err(FolderError::Refused(UNSUPPORTED.to_owned()))
-}
-
-#[cfg(not(unix))]
-pub fn create(
-    parent: &str,
-    parent_identity: Option<Identity>,
-    name: &str,
-) -> Result<Resolved, FolderError> {
-    let _ = (parent, parent_identity, name);
-    Err(FolderError::Refused(UNSUPPORTED.to_owned()))
-}
-
-#[cfg(not(unix))]
-pub fn discard(made: &Resolved) -> bool {
-    let _ = made;
-    false
-}
-
-#[cfg(not(unix))]
-pub fn read(
-    root: &str,
-    identity: Option<Identity>,
-    ubiquity: &dyn crate::sync_engine::vault::Ubiquity,
-) -> Listing {
-    let _ = (root, identity, ubiquity);
-    Listing::Failed(UNSUPPORTED.to_owned())
-}
-
-#[cfg(not(unix))]
-pub fn apply(
-    root: &str,
-    identity: Option<Identity>,
-    ops: &[FolderOp],
-    ubiquity: &dyn crate::sync_engine::vault::Ubiquity,
-) -> Result<Vec<String>, String> {
-    let _ = (root, identity, ops, ubiquity);
-    Err(UNSUPPORTED.to_owned())
 }
 
 fn identity_value(identity: &Identity) -> Value {
@@ -1407,6 +1394,13 @@ pub struct SharedFolders {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binding {
+    AlreadyBound,
+    Bound,
+    NotSaved,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Removal {
     Detached,
     Waiting,
@@ -1617,12 +1611,12 @@ impl SharedFolders {
             between();
         }
         let saved = save_folders(&self.data_dir, &folders, Some(&self.store));
+        self.save_failed
+            .store(saved.is_err(), std::sync::atomic::Ordering::Release);
         drop(saving);
         if let Err(problem) = &saved {
             log::warn!("the shared folders list wasn't saved: {problem}");
         }
-        self.save_failed
-            .store(saved.is_err(), std::sync::atomic::Ordering::Release);
         self.rewatch();
         saved.is_ok()
     }
@@ -1685,16 +1679,21 @@ impl SharedFolders {
             },
         );
         let saved = self.save();
+        drop(self.plan.lock());
+        self.wake.notify_all();
         self.notify();
         saved
     }
 
-    pub fn bind_if_unbound(&self, profile: &ProfileId, key: &str, made: &Resolved) -> bool {
+    pub fn bind_if_unbound(&self, profile: &ProfileId, key: &str, made: &Resolved) -> Binding {
         if self.bound(profile, key).is_some() {
-            return false;
+            return Binding::AlreadyBound;
         }
-        self.bind(profile, key, &made.path, Some(made.identity));
-        true
+        if self.bind(profile, key, &made.path, Some(made.identity)) {
+            Binding::Bound
+        } else {
+            Binding::NotSaved
+        }
     }
 
     pub fn unbind(&self, profile: &ProfileId, key: &str) -> bool {
@@ -1993,22 +1992,36 @@ fn run_rounds(me: &Weak<SharedFolders>) {
     loop {
         let Some(folders) = me.upgrade() else { return };
         let (due, check_local, poll) = {
+            let folders_guard = folders.folders.lock();
+            let has_folders = !folders_guard.is_empty();
             let mut plan = folders.plan.lock();
+            drop(folders_guard);
             if plan.stop {
                 return;
             }
+            if !has_folders && plan.due.is_empty() && plan.check_local_at.is_none() {
+                plan.next_poll = None;
+                folders.wake.wait(&mut plan);
+                continue;
+            }
             let now = Instant::now();
-            let next_poll = *plan.next_poll.get_or_insert(now + POLL);
+            let next_poll = has_folders.then(|| *plan.next_poll.get_or_insert(now + POLL));
             let soonest = plan
                 .due
                 .values()
                 .copied()
                 .chain(plan.check_local_at)
-                .chain(std::iter::once(next_poll))
-                .min()
-                .unwrap_or(next_poll);
-            if soonest > now {
-                folders.wake.wait_until(&mut plan, soonest);
+                .chain(next_poll)
+                .min();
+            match soonest {
+                Some(at) if at > now => {
+                    folders.wake.wait_until(&mut plan, at);
+                }
+                None => {
+                    folders.wake.wait(&mut plan);
+                    continue;
+                }
+                Some(_) => {}
             }
             if plan.stop {
                 return;
@@ -2027,7 +2040,7 @@ fn run_rounds(me: &Weak<SharedFolders>) {
             if check {
                 plan.check_local_at = None;
             }
-            let poll = plan.next_poll.is_some_and(|at| at <= now);
+            let poll = has_folders && plan.next_poll.is_some_and(|at| at <= now);
             if poll {
                 plan.next_poll = Some(now + POLL);
             }
@@ -2340,6 +2353,14 @@ fn choose_parent(
     if icloud {
         return Some(location.to_string_lossy().into_owned());
     }
+    #[cfg(not(target_os = "macos"))]
+    let question = ardia_ui::Confirmation {
+        title: "Choose Where to Share This Folder".into(),
+        message: "Choose a folder that syncs with the people you want to share with.".into(),
+        confirm: "Choose Folder…".into(),
+        destructive: false,
+    };
+    #[cfg(target_os = "macos")]
     let question = ardia_ui::Confirmation {
         title: "iCloud Drive Is Off".into(),
         message: "Shared folders live in iCloud Drive, where the people you invite get your changes. Turn it on in System Settings › Apple Account › iCloud, or keep the folder in another folder that syncs, like one in Dropbox.".into(),
@@ -2453,6 +2474,21 @@ pub fn add_shared_folder(
     SyncAnswer::Done
 }
 
+fn share_failed(
+    engine: &crate::sync_engine::SyncEngine,
+    window: &ardia_state::WindowId,
+    reason: String,
+) -> SyncAnswer {
+    toast(
+        engine,
+        window,
+        "Couldn’t share this folder",
+        Some(&reason),
+        "exclamationmark.icloud",
+    );
+    SyncAnswer::Failed(reason)
+}
+
 pub fn share_folder(
     engine: &crate::sync_engine::SyncEngine,
     window: &ardia_state::WindowId,
@@ -2476,9 +2512,20 @@ pub fn share_folder(
         let Some(parent) = choose_parent(engine, &folders, window) else {
             return SyncAnswer::Flag(false);
         };
+        #[cfg(not(target_os = "macos"))]
+        let (parent, parent_identity) = if folders.location().1 {
+            (parent, None)
+        } else {
+            match resolve(&parent) {
+                Ok(found) => (found.path, Some(found.identity)),
+                Err(problem) => return share_failed(engine, window, problem.text()),
+            }
+        };
+        #[cfg(target_os = "macos")]
+        let parent_identity = None;
         let made = match create(
             &parent,
-            None,
+            parent_identity,
             if label.is_empty() {
                 "Shared Folder"
             } else {
@@ -2486,22 +2533,20 @@ pub fn share_folder(
             },
         ) {
             Ok(made) => made,
-            Err(problem) => {
-                toast(
-                    engine,
-                    window,
-                    "Couldn’t share this folder",
-                    Some(&problem.text()),
-                    "exclamationmark.icloud",
-                );
-                return SyncAnswer::Failed(problem.text());
-            }
+            Err(problem) => return share_failed(engine, window, problem.text()),
         };
-        if !folders.bind_if_unbound(&g.profile_id, &key, &made) {
-            discard(&made);
+        match folders.bind_if_unbound(&g.profile_id, &key, &made) {
+            Binding::Bound => {}
+            Binding::AlreadyBound => {
+                discard(&made);
+            }
+            Binding::NotSaved => return SyncAnswer::Failed(SAVE_FAILED.to_owned()),
         }
     }
     folders.round(&g.profile_id, &key);
+    if folders.save_failed() {
+        return SyncAnswer::Failed(SAVE_FAILED.to_owned());
+    }
     let Some(folder) = folders.bound(&g.profile_id, &key) else {
         return SyncAnswer::Flag(false);
     };
@@ -2531,10 +2576,26 @@ pub fn share_folder(
             return SyncAnswer::Failed(reason);
         }
     }
-    let url = file_url_of(&folder.path);
-    let window_id = window.clone();
-    let shown = on_main(engine, move |c| c.share_folder_url(&window_id, &url)).unwrap_or(false);
-    SyncAnswer::Flag(shown)
+    #[cfg(target_os = "macos")]
+    {
+        let url = file_url_of(&folder.path);
+        let window_id = window.clone();
+        let shown = on_main(engine, move |c| c.share_folder_url(&window_id, &url)).unwrap_or(false);
+        SyncAnswer::Flag(shown)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if !engine
+            .host()
+            .on_main(crate::sync_engine::host::MAIN_TIMEOUT, |app| {
+                app.config().background
+            })
+            .unwrap_or(true)
+        {
+            crate::sync_engine::actions::platform::reveal(&folder.path);
+        }
+        SyncAnswer::Done
+    }
 }
 
 pub fn reveal_group_folder(engine: &crate::sync_engine::SyncEngine, group: &GroupId) -> SyncAnswer {
@@ -2867,6 +2928,24 @@ mod round_tests {
         assert!(stopped.finished && !stopped.succeeded);
     }
 
+    #[test]
+    fn a_share_whose_bind_fails_to_save_reports_not_saved() {
+        let data = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        let (store, window) = mac("w");
+        let group = shared_group(&store, &window, &[]);
+        let folders = SharedFolders::new(data.path(), true, store.clone(), Weak::new());
+        let made = create(&shared.path().to_string_lossy(), None, "Team Links").unwrap();
+        let profile = ProfileId::new("default");
+        let key = store.snapshot().groups[&group].pin_key().to_owned();
+        std::fs::create_dir_all(data.path().join(DOC).join("in-the-way")).unwrap();
+        assert_eq!(
+            folders.bind_if_unbound(&profile, &key, &made),
+            Binding::NotSaved,
+            "Share Folder reported a binding that was never saved"
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn a_file_another_mac_writes_schedules_a_round_without_polling() {
@@ -2928,6 +3007,7 @@ mod round_tests {
             group: group.clone(),
             profile: to,
             background: false,
+            place: None,
         };
         assert_eq!(
             removed_group(&move_to(work.clone()), &store.snapshot()),

@@ -25,6 +25,10 @@ impl Tx<'_> {
             self.forget_openers(window, &profile);
         }
         let shown_before = w.active_tab_ids.get(&profile).cloned();
+        let shown_top_app = shown_before
+            .as_ref()
+            .filter(|_| !spec.background)
+            .and_then(|id| self.shown_top_app(id));
         let link_opener = spec.opener.clone().filter(|_| !spec.background);
         let id = self.ids.tab();
         let opener = spec
@@ -57,17 +61,38 @@ impl Tx<'_> {
         }
         tab.opener_id = spec.opener.clone();
         tab.link_opener_id = spec.opener;
+        tab.close_return_to = shown_top_app.filter(|_| tab.pin.is_none());
         tab.unseen = spec.background;
-        let index = spec.index.unwrap_or_else(|| {
-            if tab.pin.is_some() {
-                w.tab_ids
-                    .iter()
-                    .rposition(|t| self.s.tabs.get(t).is_some_and(|t| t.is_pinned()))
-                    .map_or(0, |i| i + 1)
-            } else {
-                self.insertion_index(&w, &tab, spec.background)
-            }
-        });
+        let index =
+            spec.index.unwrap_or_else(|| {
+                let same_profile =
+                    |id: &TabId| self.s.tabs.get(id).is_some_and(|t| t.profile_id == profile);
+                if tab.pin.is_some() {
+                    let row_after = tab
+                        .pin
+                        .as_ref()
+                        .is_some_and(TabPin::is_row)
+                        .then_some(spec.after.as_ref())
+                        .flatten()
+                        .filter(|id| {
+                            w.tab_ids.contains(id) && same_profile(id) && self.lane_of(id) == 1
+                        });
+                    if let Some(after) = row_after {
+                        self.outside_split(&w, self.after_panes_in_section(&w, after))
+                    } else {
+                        w.tab_ids
+                            .iter()
+                            .rposition(|t| self.s.tabs.get(t).is_some_and(|t| t.is_pinned()))
+                            .map_or(0, |i| i + 1)
+                    }
+                } else if let Some(after) = spec.after.as_ref().filter(|id| {
+                    w.tab_ids.contains(id) && same_profile(id) && self.lane_of(id) == 2
+                }) {
+                    self.outside_split(&w, self.after_panes_in_section(&w, after))
+                } else {
+                    self.insertion_index(&w, &tab, spec.background)
+                }
+            });
         Arc::make_mut(&mut self.s.tabs).insert(id.clone(), Arc::new(tab));
         self.note_tab(&id, Topics::TABS, false);
         if let Some(w) = self.window_mut(window) {
@@ -213,6 +238,16 @@ impl Tx<'_> {
         {
             self.adopt_parked_pins(&tab.window_id, &tab.profile_id);
         }
+        if leaving
+            && kind == Some(WindowKind::Main)
+            && self.s.focus_order.first() == Some(&tab.window_id)
+        {
+            self.s.last_profile_id = Some(tab.profile_id.clone());
+            self.out.changes.note(Topics::FOCUS, false);
+            self.out
+                .counts
+                .push(("focused_tab_activation_profile_updates", 1));
+        }
         if let Some(w) = self.window_mut(&tab.window_id) {
             if kind != Some(WindowKind::Incognito) {
                 w.profile_id = tab.profile_id.clone();
@@ -275,6 +310,9 @@ impl Tx<'_> {
             ));
         }
         let from = tab.window_id.clone();
+        if from == *window {
+            self.sidebar_moves.insert(id.clone());
+        }
         if from != *window {
             self.settle_peeks(&HashSet::from([id.clone()]));
             let gone = HashSet::from([id.clone()]);
@@ -356,6 +394,7 @@ impl Tx<'_> {
                 .unwrap_or(w.tab_ids.len());
             w.tab_ids.splice(at..at, ids.iter().cloned());
         }
+        self.sidebar_moves.extend(ids);
         self.reorder_window(window);
         Ok(())
     }
@@ -389,6 +428,39 @@ impl Tx<'_> {
         }
         self.reorder_window(&tab.window_id);
         Ok(())
+    }
+
+    pub(super) fn drop_pinned_rows(
+        &mut self,
+        ids: &[TabId],
+        before: Option<&TabId>,
+    ) -> Result<(), ActionError> {
+        let Some(first) = ids.first() else {
+            return Ok(());
+        };
+        let lead = self.require_listed_tab(first)?;
+        let window = self.require_window(&lead.window_id)?;
+        let wanted: HashSet<_> = crate::tidy::with_split_rows(self.s, ids)
+            .into_iter()
+            .collect();
+        let moving: Vec<_> = window
+            .tab_ids
+            .iter()
+            .filter(|id| {
+                wanted.contains(*id)
+                    && self
+                        .s
+                        .tabs
+                        .get(*id)
+                        .is_some_and(|t| t.profile_id == lead.profile_id)
+            })
+            .cloned()
+            .collect();
+        if before.is_some_and(|id| moving.contains(id)) {
+            return Ok(());
+        }
+        self.pin_tabs(&moving, Some(TabPin::Row))?;
+        self.move_tabs(&moving, &window.id, before)
     }
 
     pub(super) fn pin_tabs(
@@ -496,6 +568,7 @@ impl Tx<'_> {
         if let Some(w) = self.window_mut(&window) {
             w.tab_ids = rest;
         }
+        self.sidebar_moves.extend(moving);
         self.reorder_window(&window);
         Ok(())
     }
@@ -568,6 +641,14 @@ impl Tx<'_> {
         }
         self.out.tab = Some(id.clone());
         Ok(())
+    }
+
+    pub(super) fn shown_top_app(&self, shown: &TabId) -> Option<TabId> {
+        self.s
+            .tabs
+            .get(shown)
+            .filter(|t| crate::pin_share::is_top_app(t))
+            .map(|t| t.id.clone())
     }
 
     pub(super) fn switch_keeps_openers(&self, from: &TabId, to: &TabId) -> bool {
@@ -680,6 +761,9 @@ impl Tx<'_> {
             if let Some(v) = update.audible {
                 live.audible = v;
             }
+            if let Some(v) = update.discarded {
+                live.discarded = v;
+            }
             if let Some(v) = update.theme_color {
                 live.theme_color = v;
             }
@@ -784,7 +868,7 @@ impl Tx<'_> {
         }
     }
 
-    pub(super) fn duplicate(&mut self, id: &TabId) -> Result<TabId, ActionError> {
+    pub(super) fn duplicate(&mut self, id: &TabId, background: bool) -> Result<TabId, ActionError> {
         let tab = self.require_listed_tab(id)?;
         let window = tab.window_id.clone();
         let index = self
@@ -793,14 +877,20 @@ impl Tx<'_> {
             .get(&window)
             .and_then(|w| w.tab_ids.iter().position(|t| t == id))
             .map(|i| i + 1);
+        let page_holder = crate::pin_share::holder_of_page(Some(&*tab))
+            .and_then(|holder| self.s.tabs.get(holder))
+            .cloned()
+            .unwrap_or_else(|| tab.clone());
         let snapshot = TabSnapshot {
             pin: None,
+            engine: page_holder.engine,
             ..tab.snapshot()
         };
         let new = self.new_tab(
             &window,
             NewTab {
                 index,
+                background,
                 ..NewTab::restoring(snapshot)
             },
         )?;
@@ -811,11 +901,40 @@ impl Tx<'_> {
             } else {
                 let mut copied = TabPage::ADOPTED;
                 copied.request(&requested);
+                copied.made_by = page_holder.page.adopted_from();
                 copied
             };
         }
-        self.activate(&new);
+        self.keep_beside_in_group(&window, id, &new);
+        if !background {
+            self.activate(&new);
+        }
         Ok(new)
+    }
+
+    fn keep_beside_in_group(&mut self, window: &WindowId, source: &TabId, copy: &TabId) {
+        if self.s.split_of(source.as_str()).is_some() {
+            return;
+        }
+        let Some(group) = self
+            .s
+            .group_of(source.as_str())
+            .filter(|g| !g.pinned)
+            .map(|g| g.id.clone())
+        else {
+            return;
+        };
+        self.join_group(&group, copy);
+        if let Some(w) = self.window_mut(window) {
+            w.tab_ids.retain(|t| t != copy);
+            let at = w
+                .tab_ids
+                .iter()
+                .position(|t| t == source)
+                .map_or(w.tab_ids.len(), |i| i + 1);
+            w.tab_ids.insert(at, copy.clone());
+        }
+        self.reorder_window(window);
     }
 
     pub(super) fn return_to_pinned(&mut self, id: &TabId) -> Result<(), ActionError> {
@@ -1069,14 +1188,11 @@ impl Tx<'_> {
     pub(super) fn cycle(&mut self, window: &WindowId, delta: i32) -> Result<(), ActionError> {
         let w = self.require_window(window)?;
         let active = w.active_tab().cloned();
-        let eligible = |t: &Tab| {
-            Some(&t.id) == active.as_ref()
-                || (!t.page.is_asleep() && !crate::pin_share::is_page_unloaded(self.s, &t.id))
-        };
+        let eligible = |_: &Tab| true;
         let rows: Vec<TabId> = self
             .numbered_tabs(window, &eligible)
             .into_iter()
-            .filter(|t| self.s.tabs.get(t).is_some_and(|t| eligible(t)))
+            .filter(|t| self.s.tabs.contains_key(t))
             .collect();
         let owners = self.collapsed_owners(window);
         let newest = |group: &GroupId| {
@@ -1125,6 +1241,11 @@ impl Tx<'_> {
         } as usize;
         let next = stops[next].clone();
         if Some(&next) != active.as_ref() {
+            if self.s.tabs.get(&next).is_some_and(|t| {
+                t.page.is_asleep() || crate::pin_share::is_page_unloaded(self.s, &t.id)
+            }) {
+                self.out.counts.push(("tab_steps_to_unloaded", 1));
+            }
             self.switch_to(&next);
         }
         Ok(())
@@ -1148,14 +1269,6 @@ impl Tx<'_> {
             Some(i) => view.get(i).cloned(),
             None => view.last().cloned(),
         }
-    }
-}
-
-impl BrowserState {
-    pub fn numbered_tab(&self, window: &WindowId, index: Option<usize>) -> Option<TabId> {
-        let mut scratch = self.clone();
-        let ids = IdGen::with_launch("");
-        Tx::new(&mut scratch, 0, &ids).numbered_pick(window, index)
     }
 }
 

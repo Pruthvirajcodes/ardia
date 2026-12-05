@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -137,6 +138,32 @@ pub(crate) struct PendingLink {
     disposition: String,
 }
 
+impl PendingLink {
+    fn current_opener<'a>(
+        &self,
+        state: &'a ardia_state::BrowserState,
+    ) -> Option<&'a ardia_state::tabs::Tab> {
+        state
+            .tab(self.opener.as_str())
+            .map(AsRef::as_ref)
+            .filter(|tab| {
+                tab.window_id == self.window
+                    && self
+                        .profile
+                        .as_ref()
+                        .is_none_or(|profile| *profile == tab.profile_id)
+            })
+    }
+
+    fn opener_is_showing(&self, state: &ardia_state::BrowserState) -> bool {
+        self.current_opener(state).is_some_and(|tab| {
+            state
+                .window(self.window.as_str())
+                .is_some_and(|window| window.profile_id == tab.profile_id)
+        })
+    }
+}
+
 const LINK_URL_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 fn is_blank_link(url: &str) -> bool {
@@ -218,6 +245,7 @@ fn merge_update(into: &mut PageUpdate, from: PageUpdate) {
         can_go_back,
         can_go_forward,
         audible,
+        discarded,
         theme_color,
         icon_theme,
         security,
@@ -243,6 +271,7 @@ fn merge_update(into: &mut PageUpdate, from: PageUpdate) {
         can_go_back,
         can_go_forward,
         audible,
+        discarded,
         theme_color,
         icon_theme,
         security,
@@ -282,6 +311,27 @@ impl PageBatch {
     }
 }
 
+type MediaReportFrames = HashMap<EngineTabId, HashSet<String>>;
+
+fn drop_retired_media_reports(events: &mut Vec<crate::counted::Counted<EngineEvent>>) {
+    let mut retired = HashSet::new();
+    events.reverse();
+    events.retain(|event| match event.get() {
+        EngineEvent::DiscardedChanged { tab, .. } => {
+            retired.insert(*tab);
+            true
+        }
+        EngineEvent::PageMessage { tab, message } if message.kind == "nowPlaying" => {
+            !retired.contains(tab)
+        }
+        EngineEvent::AudioChanged { tab, .. }
+        | EngineEvent::PipChanged { tab, .. }
+        | EngineEvent::MediaAccessChanged { tab, .. } => !retired.contains(tab),
+        _ => true,
+    });
+    events.reverse();
+}
+
 impl AppCoordinator {
     pub(crate) fn quit_cancel_in_flight(&self) -> bool {
         self.events_ahead
@@ -298,7 +348,33 @@ impl AppCoordinator {
         self.events_ahead.lock().contains(event) || self.feed.is_queued(event)
     }
 
-    pub(crate) fn apply_counted_events(&self, events: Vec<crate::counted::Counted<EngineEvent>>) {
+    pub(crate) fn apply_counted_events(
+        &self,
+        mut events: Vec<crate::counted::Counted<EngineEvent>>,
+    ) {
+        let media_recovery = if let Some(overflow) = events
+            .first()
+            .filter(|event| matches!(event.get(), EngineEvent::EventsDropped { resync: true, .. }))
+        {
+            let _counting = overflow.enter();
+            drop_retired_media_reports(&mut events);
+            let mut media_report_frames = MediaReportFrames::new();
+            for event in &events {
+                if let EngineEvent::PageMessage { tab, message } = event.get()
+                    && message.kind == "nowPlaying"
+                    && !message.main_frame
+                    && !message.frame_id.is_empty()
+                {
+                    media_report_frames
+                        .entry(*tab)
+                        .or_default()
+                        .insert(message.frame_id.clone());
+                }
+            }
+            Some(crate::counted::Counted::new(media_report_frames))
+        } else {
+            None
+        };
         let outer = {
             let mut ahead = self.events_ahead.lock();
             let outer = ahead.clone();
@@ -357,6 +433,9 @@ impl AppCoordinator {
         }
         self.flush_pages(&mut batch);
         self.report_commits(&mut commits);
+        if let Some(recovery) = media_recovery {
+            recovery.run(|frames| self.refresh_resynced_media(&frames));
+        }
     }
 
     fn flush_pages(&self, batch: &mut PageBatch) {
@@ -633,10 +712,15 @@ impl AppCoordinator {
                 }
             }
             EngineEvent::PermissionRequested { ref request, .. }
+                if self.permission_already_asked(&request.id) =>
+            {
+                ardia_telemetry::counts::count("permission_asks_repeated");
+            }
+            EngineEvent::PermissionRequested { ref request, .. }
                 if self.turned_down_unasked(request) => {}
             EngineEvent::PermissionRequested { tab, ref request } => {
-                match tab.and_then(|tab| self.state_tab(tab)) {
-                    Some(tab) => {
+                match tab.and_then(|engine_tab| Some((engine_tab, self.state_tab(engine_tab)?))) {
+                    Some((asking_page, tab)) => {
                         let request = request.clone();
                         let shown_tab = tab.clone();
                         self.decide_permission_then(
@@ -645,6 +729,12 @@ impl AppCoordinator {
                             &request.origin.clone(),
                             &request.permissions.clone(),
                             move |me, verdict| {
+                                if me.engine_tab(&shown_tab) != Some(asking_page) {
+                                    ardia_telemetry::counts::count(
+                                        "permission_asks_outlived_their_page",
+                                    );
+                                    return;
+                                }
                                 if verdict == crate::control_decide::PermissionVerdict::Deny {
                                     ardia_telemetry::counts::count("cli_decide_permissions_denied");
                                     me.resolve_permission(
@@ -679,6 +769,33 @@ impl AppCoordinator {
                 }
             }
             EngineEvent::ExternalAppRequest { ref request, .. }
+                if request.get("askedInPopupWindow") == Some(&serde_json::Value::Bool(true)) =>
+            {
+                ardia_telemetry::counts::count("external_app_prompts_in_popup_windows");
+                if let Some(id) = request.get("id").and_then(serde_json::Value::as_str) {
+                    let key = PromptKey::ExternalApp(id.to_owned());
+                    self.bridge.lock().prompts.release(&key);
+                    if let Some(engine) = self.engine() {
+                        engine.events().settle_prompt(&key);
+                    }
+                }
+            }
+            EngineEvent::ExternalAppRequest { tab, ref request }
+                if self.external_app_ask_left_its_document(tab, request) =>
+            {
+                ardia_telemetry::counts::count("app_link_asks_dropped_on_navigation");
+                if let Some(id) = request.get("id").and_then(serde_json::Value::as_str) {
+                    let key = PromptKey::ExternalApp(id.to_owned());
+                    self.bridge.lock().prompts.release(&key);
+                    if let Some(engine) = self.engine()
+                        && let Err(problem) = engine.resolve_external_app(id, false, false)
+                    {
+                        log::debug!("the late app link ask was already gone: {problem}");
+                        engine.events().settle_prompt(&key);
+                    }
+                }
+            }
+            EngineEvent::ExternalAppRequest { ref request, .. }
                 if crate::site::external_app_ask(request).is_none() =>
             {
                 ardia_telemetry::counts::count("external_app_requests_without_app");
@@ -689,11 +806,26 @@ impl AppCoordinator {
                     log::warn!("couldn't turn down {id}: {problem}");
                 }
             }
+            EngineEvent::ExternalAppRequest { ref request, .. }
+                if request
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|id| self.bridge.lock().prompts.request(id).is_some()) => {}
             EngineEvent::ExternalAppRequest { tab, ref request } => {
                 ardia_telemetry::counts::count("external_app_prompts");
+                let asked_commits = request_document_commits(request).or_else(|| {
+                    self.engine()?
+                        .tab_info(tab)
+                        .ok()
+                        .map(|info| info.committed_document_count)
+                });
                 match self.state_tab(tab) {
                     Some(tab) => {
-                        let changed = self.bridge.lock().prompts.external_app(&tab, request);
+                        let changed = self.bridge.lock().prompts.external_app_for_document(
+                            &tab,
+                            request,
+                            asked_commits,
+                        );
                         if changed {
                             self.publish_prompts(&tab);
                         }
@@ -711,11 +843,7 @@ impl AppCoordinator {
                 );
             }
             EngineEvent::CastDialog { tab, ref dialog } => {
-                let open = dialog.open;
-                self.hold_or_release(event.clone(), open);
-                self.set_tab_popover(tab, open.then_some(Popover::Cast), |popover| {
-                    *popover == Popover::Cast
-                });
+                self.update_cast_dialog(tab, dialog, event.clone());
                 self.signal.emit(ardia_ui::host_data::HostTopics::CAST);
             }
             EngineEvent::CastRoutes { routes, .. } => {
@@ -723,7 +851,7 @@ impl AppCoordinator {
                 self.signal.emit(ardia_ui::host_data::HostTopics::CAST);
             }
             EngineEvent::MediaAccessChanged { tab, access } => {
-                if let Some(tab) = self.state_tab(tab) {
+                if let Some(tab) = self.engine_media_tab(tab) {
                     let mut bridge = self.bridge.lock();
                     let any = access.camera || access.microphone || access.screen;
                     let changed = if any {
@@ -813,7 +941,11 @@ impl AppCoordinator {
                 discarded,
                 ref reason,
             } => {
-                if discarded && let Some(tab) = self.state_tab(tab) {
+                if let Some(tab) = self.state_tab(tab) {
+                    if !discarded {
+                        self.resume_media_after_discard(&tab);
+                        return;
+                    }
                     let pinned = self
                         .store()
                         .snapshot()
@@ -822,19 +954,17 @@ impl AppCoordinator {
                     if pinned && reason.as_deref() == Some("proactive") {
                         ardia_telemetry::counts::count("pinned_tabs_slept_by_memory_saver");
                     }
-                    self.bridge
-                        .lock()
-                        .applied
-                        .entry(tab.clone())
-                        .or_default()
-                        .asleep = true;
-                    self.dispatch_quietly(Action::SleepTabs { tabs: vec![tab] });
+                    self.mark_slept(&tab);
                 }
             }
-            EngineEvent::AppUrlRequested { tab, url, .. } => {
+            EngineEvent::AppUrlRequested {
+                tab: engine_tab,
+                url,
+                user_gesture,
+            } => {
                 let app_page =
                     ardia_ui::pages::is_internal(&url) || self.plugin_page_title(&url).is_some();
-                match (app_page, self.state_tab(tab)) {
+                match (app_page, self.state_tab(engine_tab)) {
                     (true, Some(tab)) => {
                         if let Err(problem) =
                             self.dispatch_action(Action::Navigate { tab, input: url })
@@ -849,12 +979,18 @@ impl AppCoordinator {
                                 .tab(id.as_str())
                                 .map(|t| t.profile_id.clone())
                         });
+                        let trusted_source = tab.as_ref().is_some_and(|id| {
+                            self.internal_page_of(id).is_none()
+                                && !self.shows_plugin_page(id)
+                                && self
+                                    .engine_page(id)
+                                    .is_some_and(|page| trusted_webui_source(&page.url))
+                        });
                         if !self.open_app_url(&url, profile)
-                            && matches!(
-                                ardia_state::omnibox::url::app_url_route(&url),
-                                Some(ardia_state::omnibox::url::AppRoute::Engine(_))
-                            )
+                            && user_gesture
+                            && trusted_source
                             && let Some(tab) = tab
+                            && allowlisted_engine_app_url(&url)
                             && let Err(problem) =
                                 self.dispatch_action(Action::Navigate { tab, input: url })
                         {
@@ -950,6 +1086,12 @@ impl AppCoordinator {
                     self.password_app_extension_changed(&service);
                     self.extensions_changed();
                 }
+                ardia_engine::ServiceTopic::ExtensionInstalled => {
+                    self.extension_installed(&service);
+                }
+                ardia_engine::ServiceTopic::ExtensionInstallInvalidated => {
+                    self.extension_install_invalidated(&service);
+                }
                 ardia_engine::ServiceTopic::ExtensionsAction => {
                     if service
                         .payload
@@ -1027,8 +1169,13 @@ impl AppCoordinator {
             | EngineEvent::ContextMenuShown { .. }
             | EngineEvent::NavigationBecameDownload { .. }
             | EngineEvent::Responsive { .. } => {}
-            EngineEvent::DocumentCommitted { .. } => {
+            EngineEvent::DocumentCommitted { tab } => {
                 self.note_document_committed_for_file_arms();
+                self.drop_held_app_link_asks(tab);
+                if let Some(tab) = self.state_tab(tab) {
+                    self.drop_app_link_asks_of_left_document(&tab, false);
+                    self.capture_document_committed(&tab);
+                }
             }
             EngineEvent::PageScroll { .. } | EngineEvent::PageOverscroll { .. } => {
                 self.note_page_scroll_ack(&event);
@@ -1116,10 +1263,19 @@ impl AppCoordinator {
             .map(|tab| tab.profile_id.clone())
             .into_iter()
             .chain(state.window(window.as_str()).map(|w| w.profile_id.clone()));
+        let owner_folder = state
+            .profiles
+            .contains_key(&owner)
+            .then(|| crate::reconcile::canonical_profile_folder(&state, &owner));
         let bridge = self.bridge.lock();
         let shares = |profile: &ProfileId| {
             *profile == owner
                 || engine_profile.is_some_and(|id| bridge.profiles.engine_of(profile) == Some(id))
+                || owner_folder.as_deref().is_some_and(|folder| {
+                    !profile.is_incognito()
+                        && state.profiles.contains_key(profile)
+                        && crate::reconcile::canonical_profile_folder(&state, profile) == folder
+                })
         };
         let chosen = candidates.into_iter().find(|profile| shares(profile));
         drop(bridge);
@@ -1148,6 +1304,10 @@ impl AppCoordinator {
                     .first()
                     .and_then(|window| state.window(window.as_str()))
                     .map(|window| window.profile_id.clone());
+                let owner_folder = state
+                    .profiles
+                    .contains_key(owner)
+                    .then(|| crate::reconcile::canonical_profile_folder(&state, owner));
                 let bridge = self.bridge.lock();
                 let front = focused
                     .into_iter()
@@ -1156,6 +1316,12 @@ impl AppCoordinator {
                         profile == owner
                             || (engine_profile.is_some()
                                 && bridge.profiles.engine_of(profile) == engine_profile)
+                            || owner_folder.as_deref().is_some_and(|folder| {
+                                !profile.is_incognito()
+                                    && state.profiles.contains_key(profile)
+                                    && crate::reconcile::canonical_profile_folder(&state, profile)
+                                        == folder
+                            })
                     });
                 drop(bridge);
                 match front {
@@ -1294,6 +1460,7 @@ impl AppCoordinator {
             };
             let left_closed = bridge.strip_follow.awaiting_echo(&window, now)
                 || bridge.strip_follow.closing_shown(&window, now)
+                || bridge.deferred_activate.contains_key(&window)
                 || bridge.closing_tabs.contains(&previous)
                 || bridge.tabs.by_right(&previous).is_none();
             let trigger = if inserted {
@@ -1371,6 +1538,30 @@ impl AppCoordinator {
         };
         if let Some(known) = self.state_tab(tab) {
             let state = self.store.snapshot();
+            let needs_slot = {
+                let mut bridge = self.bridge.lock();
+                if let Some(listed) = state.tab(known.as_str()) {
+                    let current_profile = bridge.profiles.engine_of(&listed.profile_id);
+                    let tab_profile = bridge.tab_profiles.get(&known).copied();
+                    let is_shown = state
+                        .window(listed.window_id.as_str())
+                        .is_some_and(|w| crate::reconcile::shown_tabs(&state, w).contains(&known));
+                    if is_shown && current_profile.is_some() && current_profile == tab_profile {
+                        bridge.stale_profile_recoveries.remove(&listed.profile_id);
+                    }
+                }
+                let wanted_slot = bridge
+                    .page_slots
+                    .get(&state_window)
+                    .is_some_and(|slots| slots.iter().any(|(listed, _)| listed == &known));
+                let visible_slot = bridge
+                    .placed_slots
+                    .get(&state_window)
+                    .and_then(|slots| slots.get(&tab))
+                    .is_some_and(crate::reconcile::SlotPlacement::is_visible);
+                wanted_slot && !visible_slot
+            };
+            self.flush_hard_reload(&known, tab, false);
             let moved = state
                 .tab(known.as_str())
                 .is_some_and(|t| t.window_id != state_window);
@@ -1390,6 +1581,8 @@ impl AppCoordinator {
                     window: state_window,
                     index,
                 });
+            } else if needs_slot {
+                self.mark_dirty();
             }
             return;
         }
@@ -1422,23 +1615,6 @@ impl AppCoordinator {
         } else {
             disposition
         };
-        if let Some(opener_engine) = opener.filter(|opener| {
-            crate::link_clicks::waits_for_click(disposition)
-                && !self.link_click_decided(tab)
-                && self.state_tab(*opener).is_some()
-        }) {
-            if is_blank_link(&info.url) {
-                self.note_blank_link_tab(opener_engine, tab);
-            } else {
-                let disposition = disposition.to_owned();
-                self.match_link_click(tab, opener_engine, info.url.clone(), false, 0, move |me| {
-                    if me.link_tab_waiting(tab) {
-                        me.on_tab_inserted(window, tab, Some(opener_engine), &disposition);
-                    }
-                });
-                return;
-            }
-        }
         let owner = known.map(|known| known.owner);
         let placeholder = self.bridge.lock().placeholders.remove(&state_window);
         let state_tab = match placeholder {
@@ -1468,9 +1644,14 @@ impl AppCoordinator {
                         disposition: disposition.to_owned(),
                     };
                     if crate::control_decide::is_gated_url(&info.url) {
-                        return self.gate_link_tab(tab, pending, info);
+                        return self.gate_link_tab_after_click(tab, pending, info, false);
                     }
                     if is_blank_link(&info.url) {
+                        if let Some(engine) = opener_engine
+                            .filter(|_| crate::link_clicks::waits_for_click(disposition))
+                        {
+                            self.note_blank_link_tab(engine, tab);
+                        }
                         self.bridge
                             .lock()
                             .pending_links
@@ -1503,7 +1684,15 @@ impl AppCoordinator {
                 if routed {
                     return;
                 }
-                match self.list_engine_tab(&state_window, profile, opener, disposition, None) {
+                let by_page = opener.is_some();
+                match self.list_engine_tab(
+                    &state_window,
+                    profile,
+                    opener,
+                    disposition,
+                    None,
+                    by_page,
+                ) {
                     Some(created) => created,
                     None => {
                         log::warn!("{tab} couldn't be listed in {state_window}");
@@ -1552,13 +1741,14 @@ impl AppCoordinator {
     }
 
     fn routes_link_in_place(&self, tab: EngineTabId, pending: &PendingLink, url: &str) -> bool {
-        self.opens_in_place(
-            tab,
-            &pending.window,
-            Some(&pending.opener),
-            &pending.disposition,
-            url,
-        )
+        pending.opener_is_showing(&self.store.snapshot())
+            && self.opens_in_place(
+                tab,
+                &pending.window,
+                Some(&pending.opener),
+                &pending.disposition,
+                url,
+            )
     }
 
     fn opens_in_place(
@@ -1653,10 +1843,16 @@ impl AppCoordinator {
         let Some(pending) = self.bridge.lock().pending_links.remove(&tab) else {
             return;
         };
-        pending.run(|pending| self.gate_link_tab_after_click(tab, pending, info));
+        pending.run(|pending| self.gate_link_tab_after_click(tab, pending, info, true));
     }
 
-    fn gate_link_tab_after_click(&self, tab: EngineTabId, pending: PendingLink, info: TabInfo) {
+    fn gate_link_tab_after_click(
+        &self,
+        tab: EngineTabId,
+        pending: PendingLink,
+        info: TabInfo,
+        hidden: bool,
+    ) {
         let opener = pending.opener_engine.filter(|_| {
             crate::link_clicks::waits_for_click(&pending.disposition)
                 && !self.link_click_decided(tab)
@@ -1664,9 +1860,11 @@ impl AppCoordinator {
         match opener {
             Some(opener) => {
                 let first = info.url.clone();
-                self.match_link_click(tab, opener, first, true, 0, move |me| {
-                    let info = me.refreshed_link_info(tab, info);
-                    me.gate_link_tab(tab, pending, info)
+                self.match_link_click(tab, opener, first, hidden, 0, move |me| {
+                    if me.link_tab_waiting(tab) {
+                        let info = me.refreshed_link_info(tab, info);
+                        me.gate_link_tab(tab, pending, info);
+                    }
                 });
             }
             None => self.gate_link_tab(tab, pending, info),
@@ -1763,7 +1961,7 @@ impl AppCoordinator {
         };
         pending.run(|pending| {
             ardia_telemetry::counts::count("link_tabs_listed_blank");
-            self.gate_link_tab_after_click(tab, pending, info);
+            self.gate_link_tab_after_click(tab, pending, info, true);
         });
     }
 
@@ -1774,8 +1972,8 @@ impl AppCoordinator {
         opener: Option<TabId>,
         disposition: &str,
         url: Option<String>,
+        by_page: bool,
     ) -> Option<TabId> {
-        let by_page = opener.is_some();
         let page_opener = opener.clone();
         let outcome = self.store.dispatch(Action::NewTab {
             window: window.clone(),
@@ -1805,6 +2003,9 @@ impl AppCoordinator {
         mut info: TabInfo,
         verdict: Option<crate::control_decide::Opening>,
     ) {
+        let state = self.store.snapshot();
+        let opener_is_current = pending.current_opener(&state).is_some();
+        let opener_is_showing = pending.opener_is_showing(&state);
         let PendingLink {
             window,
             opener,
@@ -1812,8 +2013,10 @@ impl AppCoordinator {
             disposition,
             ..
         } = pending;
-        let (window, opener) = (&window, Some(opener));
-        let gone = self.store.snapshot().window(window.as_str()).is_none()
+        let placement_opener =
+            opener_is_current && (opener_is_showing || opened_behind(&disposition));
+        let (window, opener) = (&window, placement_opener.then_some(opener));
+        let gone = state.window(window.as_str()).is_none()
             || self.state_tab(tab).is_some()
             || self.bridge.lock().closing_tabs.contains(&tab)
             || self
@@ -1822,7 +2025,19 @@ impl AppCoordinator {
         if gone {
             return;
         }
-        let disposition = behind_if_blocked(disposition.as_str(), &info.url);
+        let profile_gone = profile
+            .as_ref()
+            .is_some_and(|p| !state.profiles.contains_key(p));
+        let disposition = if opener_is_showing {
+            behind_if_blocked(disposition.as_str(), &info.url)
+        } else {
+            "background_tab"
+        };
+        let verdict = if profile_gone {
+            Some(crate::control_decide::Opening::Cancel)
+        } else {
+            verdict
+        };
         let rewrite = match verdict {
             Some(crate::control_decide::Opening::Cancel) => {
                 self.bridge.lock().closing_tabs.insert(tab);
@@ -1836,14 +2051,16 @@ impl AppCoordinator {
         };
         let original = std::mem::take(&mut info.url);
         info.url = rewrite.clone().unwrap_or_else(|| original.clone());
-        if self.route_page_link(
-            tab,
-            window,
-            opener.as_ref(),
-            disposition,
-            &original,
-            rewrite.as_deref(),
-        ) {
+        if opener_is_showing
+            && self.route_page_link(
+                tab,
+                window,
+                opener.as_ref(),
+                disposition,
+                &original,
+                rewrite.as_deref(),
+            )
+        {
             if let Some(target) = &rewrite
                 && let Some(routed) = self.state_tab(tab)
                 && let Some(engine) = self.engine()
@@ -1854,9 +2071,17 @@ impl AppCoordinator {
             }
             return;
         }
-        let Some(created) =
-            self.list_engine_tab(window, profile, opener, disposition, Some(original.clone()))
-        else {
+        if !opener_is_current && profile.is_some() {
+            ardia_telemetry::counts::count("page_tabs_kept_in_their_space");
+        }
+        let Some(created) = self.list_engine_tab(
+            window,
+            profile,
+            opener,
+            disposition,
+            Some(original.clone()),
+            true,
+        ) else {
             log::warn!("{tab} couldn't be listed in {window}");
             return;
         };
@@ -1927,16 +2152,19 @@ impl AppCoordinator {
             }
             return;
         }
-        let (state_tab, ours, window_closing) = {
+        let (state_tab, bound_engine_profile, ours, window_closing) = {
             let mut bridge = self.bridge.lock();
             let ours = bridge.closing_tabs.remove(&tab);
             let state_tab = bridge.tabs.by_right(&tab).cloned();
+            let bound_engine_profile = state_tab
+                .as_ref()
+                .and_then(|t| bridge.tab_engine_profiles.get(t).copied());
             let window_closing = state_tab
                 .as_ref()
                 .and_then(|t| bridge.tab_homes.get(t))
                 .and_then(|w| bridge.windows.by_left(w))
                 .is_some_and(|w| bridge.closing_windows.contains_key(w));
-            (state_tab, ours, window_closing)
+            (state_tab, bound_engine_profile, ours, window_closing)
         };
         let Some(state_tab) = state_tab else {
             return;
@@ -1949,6 +2177,36 @@ impl AppCoordinator {
         let Some(listed) = state.tab(state_tab.as_str()) else {
             return;
         };
+        if let Some((bound_profile, Some(bound_epoch))) = bound_engine_profile
+            && self.bridge.lock().profiles.epoch(bound_profile) != Some(bound_epoch)
+        {
+            self.mark_dirty();
+            return;
+        }
+        if let Some(engine) = self.engine() {
+            let current_profile = self.engine_profile(&listed.profile_id);
+            let check_profile = bound_engine_profile
+                .map(|(engine_profile, _)| engine_profile)
+                .or(current_profile);
+            if let Some(engine_profile) = check_profile {
+                match crate::reconcile::engine_profile_status(engine.as_ref(), engine_profile) {
+                    crate::reconcile::ProfileStatus::Live => {}
+                    crate::reconcile::ProfileStatus::Gone => {
+                        if current_profile == Some(engine_profile) {
+                            self.recover_stale_engine_profile(engine_profile, &listed.profile_id);
+                            let _ = self.resolve_profile(&listed.profile_id);
+                        } else {
+                            self.mark_dirty();
+                        }
+                        return;
+                    }
+                    crate::reconcile::ProfileStatus::Indeterminate => {
+                        self.mark_dirty();
+                        return;
+                    }
+                }
+            }
+        }
         let single = state
             .window(listed.window_id.as_str())
             .is_some_and(|w| w.kind == WindowKind::LittleArdia);
@@ -1988,6 +2246,8 @@ impl AppCoordinator {
         {
             let mut bridge = self.bridge.lock();
             bridge.engine_active.remove(&state_window);
+            bridge.deferred_activate.remove(&state_window);
+            bridge.tab_switches.remove(&state_window);
             bridge.strip_follow.forget(&state_window);
             bridge.shown.remove(&state_window);
             bridge.window_profiles.remove(&state_window);
@@ -2156,7 +2416,7 @@ impl AppCoordinator {
     }
 
     fn on_audio(&self, tab: EngineTabId, audible: bool, muted: bool) {
-        let Some(state_tab) = self.state_tab(tab) else {
+        let Some(state_tab) = self.engine_media_tab(tab) else {
             return;
         };
         if !muted {
@@ -2174,6 +2434,7 @@ impl AppCoordinator {
                 ..PageUpdate::default()
             },
         });
+        self.wake_lifecycle();
         self.mark_dirty();
     }
 
@@ -2440,11 +2701,15 @@ impl AppCoordinator {
         else {
             return;
         };
+        self.notify_window(window, kind, message);
+    }
+
+    pub(crate) fn notify_window(&self, window: WindowId, kind: ToastKind, message: String) {
         let now = ardia_state::store::now_ms();
         self.dispatch_quietly(Action::PushToast {
             window,
             toast: Toast {
-                id: now.max(0) as u64,
+                id: ardia_ui::popovers::toast::next_toast_id(),
                 kind,
                 message,
                 action: None,
@@ -2462,20 +2727,48 @@ impl AppCoordinator {
             self.effect(ShellEffect::OpenSettings(destination));
             return true;
         }
-        let page = url
-            .strip_prefix("ardia://")
-            .unwrap_or_default()
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or_default();
-        let kind = match page {
-            "settings" => ardia_ui::UtilityWindowKind::Settings,
-            "import" => ardia_ui::UtilityWindowKind::Import,
-            "onboarding" | "welcome" => ardia_ui::UtilityWindowKind::Onboarding,
-            _ => return false,
+        let Some(kind) = ardia_ui::UtilityWindowKind::from_app_url(url) else {
+            return false;
         };
         self.effect(ShellEffect::OpenUtility(kind));
         true
+    }
+
+    fn permission_already_asked(&self, request_id: &str) -> bool {
+        !request_id.is_empty()
+            && (self.bridge.lock().prompts.request(request_id).is_some()
+                || crate::control_decide::permission_being_decided(request_id))
+    }
+
+    fn external_app_ask_left_its_document(
+        &self,
+        tab: EngineTabId,
+        request: &serde_json::Value,
+    ) -> bool {
+        let Some(asked) = request_document_commits(request) else {
+            return false;
+        };
+        self.engine()
+            .and_then(|engine| engine.tab_info(tab).ok())
+            .is_some_and(|info| info.committed_document_count > asked)
+    }
+
+    fn drop_held_app_link_asks(&self, tab: EngineTabId) {
+        let dropped = self.bridge.lock().prompts.forget_held_external_apps(tab);
+        if dropped.is_empty() {
+            return;
+        }
+        ardia_telemetry::counts::add("app_link_asks_dropped_on_navigation", dropped.len() as u64);
+        if let Some(engine) = self.engine() {
+            for id in dropped {
+                if let Err(problem) = engine.resolve_external_app(&id, false, false) {
+                    log::debug!(
+                        "the left document's held app link ask was already gone: {problem}"
+                    );
+                    engine.events().settle_prompt(&PromptKey::ExternalApp(id));
+                }
+            }
+        }
     }
 
     pub(crate) fn resync(&self) {
@@ -2483,21 +2776,7 @@ impl AppCoordinator {
         let Some(engine) = self.engine() else {
             return;
         };
-        let held: Vec<crate::counted::Counted<EngineEvent>> = engine
-            .open_prompts_stamped()
-            .into_iter()
-            .filter(|(event, _)| {
-                !self.event_in_flight(event)
-                    && !(is_quit_request(event) && self.quit_cancel_in_flight())
-            })
-            .map(|(event, stamp)| {
-                crate::counted::Counted::under(crate::counted::token_of(stamp.as_deref()), event)
-            })
-            .collect();
-        let stale = self.bridge.lock().prompts.clear_requests();
-        for tab in stale {
-            self.publish_prompts(&tab);
-        }
+        let open = engine.open_prompts_stamped();
         let mapped: Vec<(TabId, EngineTabId)> = self
             .bridge
             .lock()
@@ -2505,23 +2784,133 @@ impl AppCoordinator {
             .iter()
             .map(|(tab, engine_tab)| (tab.clone(), *engine_tab))
             .collect();
+        let mut live_tabs = Vec::with_capacity(mapped.len());
+        let mut commits_by_engine = std::collections::HashMap::with_capacity(mapped.len());
+        let mut commits_by_tab = std::collections::HashMap::with_capacity(mapped.len());
         for (tab, engine_tab) in mapped {
             let Ok(info) = engine.tab_info(engine_tab) else {
                 self.unbind_tab(&tab);
                 continue;
             };
+            commits_by_engine.insert(engine_tab, info.committed_document_count);
+            commits_by_tab.insert(tab.clone(), info.committed_document_count);
+            live_tabs.push((tab, engine_tab, info));
+        }
+        let mut live_open = Vec::with_capacity(open.len());
+        let mut stale_open = std::collections::HashSet::new();
+        for (event, stamp) in open {
+            if let EngineEvent::ExternalAppRequest { tab, ref request } = event
+                && let Some(asked) = request_document_commits(request)
+                && let Some(current) = commits_by_engine.get(&tab).copied().or_else(|| {
+                    engine
+                        .tab_info(tab)
+                        .ok()
+                        .map(|info| info.committed_document_count)
+                })
+                && current > asked
+            {
+                if let Some(id) = request.get("id").and_then(serde_json::Value::as_str) {
+                    stale_open.insert(id.to_owned());
+                }
+                continue;
+            }
+            live_open.push((event, stamp));
+        }
+        if !stale_open.is_empty() {
+            ardia_telemetry::counts::add(
+                "app_link_asks_dropped_on_navigation",
+                stale_open.len() as u64,
+            );
+            for id in &stale_open {
+                if let Err(problem) = engine.resolve_external_app(id, false, false) {
+                    log::debug!("the stale app link ask was already gone: {problem}");
+                    engine
+                        .events()
+                        .settle_prompt(&PromptKey::ExternalApp(id.clone()));
+                }
+            }
+        }
+        let still_asked: std::collections::HashSet<String> = live_open
+            .iter()
+            .filter_map(|(event, _)| open_request_id(event))
+            .collect();
+        let (dropped, republished) = {
+            let mut bridge = self.bridge.lock();
+            let dropped = bridge
+                .prompts
+                .clear_requests(|tab, id, kind, asked_commits| {
+                    id.starts_with("wk-")
+                        || (still_asked.contains(id)
+                            && (kind != crate::prompts::RequestKind::ExternalApp
+                                || asked_commits.is_none_or(|asked| {
+                                    commits_by_tab.get(tab).is_none_or(|&now| now <= asked)
+                                })))
+                });
+            let mut tabs: std::collections::HashSet<TabId> =
+                dropped.iter().map(|(tab, _, _)| tab.clone()).collect();
+            tabs.extend(bridge.prompts.tabs());
+            (dropped, tabs)
+        };
+        let mut dropped_ids = std::collections::HashSet::with_capacity(dropped.len());
+        let mut dropped_external_on_live_tab = 0u64;
+        for (tab, id, kind) in dropped {
+            dropped_ids.insert(id.clone());
+            match kind {
+                crate::prompts::RequestKind::Permission => {
+                    crate::control_decide::forget_permission(&id);
+                }
+                crate::prompts::RequestKind::ExternalApp
+                    if !id.starts_with("wk-external-") && !stale_open.contains(&id) =>
+                {
+                    if commits_by_tab.contains_key(&tab) {
+                        dropped_external_on_live_tab += 1;
+                    }
+                    if let Err(problem) = engine.resolve_external_app(&id, false, false) {
+                        log::debug!("the dropped app link ask was already gone: {problem}");
+                        engine.events().settle_prompt(&PromptKey::ExternalApp(id));
+                    }
+                }
+                crate::prompts::RequestKind::ExternalApp => {}
+            }
+        }
+        if dropped_external_on_live_tab > 0 {
+            ardia_telemetry::counts::add(
+                "app_link_asks_dropped_on_navigation",
+                dropped_external_on_live_tab,
+            );
+        }
+        let held: Vec<crate::counted::Counted<EngineEvent>> = live_open
+            .into_iter()
+            .filter(|(event, _)| {
+                let already_dropped =
+                    open_request_id(event).is_some_and(|id| dropped_ids.contains(&id));
+                !already_dropped
+                    && !self.event_in_flight(event)
+                    && !(is_quit_request(event) && self.quit_cancel_in_flight())
+            })
+            .map(|(event, stamp)| {
+                crate::counted::Counted::under(crate::counted::token_of(stamp.as_deref()), event)
+            })
+            .collect();
+        for tab in republished {
+            self.publish_prompts(&tab);
+        }
+        for (tab, engine_tab, info) in live_tabs {
+            if info.discarded {
+                self.mark_slept(&tab);
+            }
             let app_page = self.internal_page_of(&tab).is_some() || self.shows_plugin_page(&tab);
             if !app_page {
                 self.dispatch_quietly(Action::UpdatePage {
                     tab: tab.clone(),
                     update: PageUpdate {
-                        url: (!info.url.is_empty()).then_some(info.url),
+                        url: (!info.discarded && !info.url.is_empty()).then_some(info.url),
                         title: Some(info.title),
                         loading: Some(info.loading),
                         progress: Some(info.progress as f32),
                         can_go_back: Some(info.can_go_back),
                         can_go_forward: Some(info.can_go_forward),
-                        audible: Some(info.audible),
+                        audible: Some(!info.discarded && info.audible),
                         ..PageUpdate::default()
                     },
                 });
@@ -2549,6 +2938,41 @@ impl AppCoordinator {
         }
         self.apply_counted_events(held);
         self.mark_dirty();
+    }
+
+    fn refresh_resynced_media(&self, report_frames: &MediaReportFrames) {
+        let Some(engine) = self.engine() else {
+            return;
+        };
+        let waking: Vec<_> = {
+            let bridge = self.bridge.lock();
+            bridge
+                .media
+                .waiting_for_wake
+                .iter()
+                .filter_map(|tab| Some((tab.clone(), *bridge.tabs.by_left(tab)?)))
+                .collect()
+        };
+        for (tab, live) in waking {
+            if self.engine_tab(&tab) != Some(live) {
+                continue;
+            }
+            let Ok(info) = engine.tab_info(live) else {
+                continue;
+            };
+            if info.closed || info.discarded || !self.resume_media_after_discard(&tab) {
+                continue;
+            }
+            if self.engine_media_tab(live).is_none() {
+                continue;
+            }
+            self.on_audio(live, info.audible, info.muted);
+            let report = r#"{"action":"report"}"#;
+            let _ = engine.call_page(live, "media", report);
+            for frame in report_frames.get(&live).into_iter().flatten() {
+                let _ = engine.call_frame(live, frame, "media", report);
+            }
+        }
     }
 }
 
@@ -2584,6 +3008,74 @@ fn touches_the_ledger(event: &EngineEvent) -> bool {
 
 fn is_quit_request(event: &EngineEvent) -> bool {
     matches!(event, EngineEvent::MenuCommand { command, .. } if command == "terminateRequested")
+}
+
+const ALLOWED_APP_WEBUI_HOSTS: &[&str] = &[
+    "settings",
+    "extensions",
+    "management",
+    "flags",
+    "policy",
+    "components",
+    "version",
+    "credits",
+    "terms",
+    "gpu",
+    "accessibility",
+    "certificate-manager",
+    "password-manager",
+];
+
+fn trusted_webui_source(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(scheme) = ardia_state::omnibox::url::scheme_of(trimmed) else {
+        return false;
+    };
+    let trusted_scheme = scheme.eq_ignore_ascii_case("chrome")
+        || scheme.eq_ignore_ascii_case(ardia_state::omnibox::url::APP_SCHEME)
+        || scheme.eq_ignore_ascii_case("devtools");
+    if !trusted_scheme {
+        return false;
+    }
+    let Some(after) = trimmed[scheme.len() + 1..].strip_prefix("//") else {
+        return false;
+    };
+    let host_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let host = &after[..host_end];
+    !host.is_empty() && !host.contains('@')
+}
+
+fn allowlisted_engine_app_url(url: &str) -> bool {
+    match ardia_state::omnibox::url::app_url_route(url) {
+        Some(ardia_state::omnibox::url::AppRoute::Settings(Some(_))) => true,
+        Some(ardia_state::omnibox::url::AppRoute::Engine(_)) => {
+            let Some(rest) = url.strip_prefix("ardia://") else {
+                return false;
+            };
+            let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let host = rest[..host_end].to_ascii_lowercase();
+            ALLOWED_APP_WEBUI_HOSTS.contains(&host.as_str())
+        }
+        _ => false,
+    }
+}
+
+fn request_document_commits(request: &serde_json::Value) -> Option<i32> {
+    request
+        .get("documentCommits")
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|count| i32::try_from(count).ok())
+}
+
+fn open_request_id(event: &EngineEvent) -> Option<String> {
+    match event {
+        EngineEvent::PermissionRequested { request, .. } => Some(request.id.clone()),
+        EngineEvent::ExternalAppRequest { request, .. } => request
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
