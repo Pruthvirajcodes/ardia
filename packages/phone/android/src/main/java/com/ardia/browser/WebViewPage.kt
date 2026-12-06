@@ -128,7 +128,7 @@ internal class WebViewPage(
         }
     }
     private var pendingVisit: VisitKind? = null
-    private var unvisited: Pair<String, VisitKind>? = null
+    private var unvisited: Pair<String, VisitKind>? = savedBundle?.let(::readUnvisited)
     private val coverNavigation = PageCoverNavigation<Navigation, NavigationPage>(SystemClock::uptimeMillis)
     internal val coverNavigationAborted = coverNavigation.aborted
 
@@ -788,6 +788,19 @@ internal class WebViewPage(
             web.saveState(bundle)
         }
         bundle.putBoolean(DESKTOP_SITE_KEY, desktopSite)
+        unvisited?.let { (url, kind) ->
+            bundle.putString(UNVISITED_URL_KEY, url)
+            bundle.putString(UNVISITED_KIND_KEY, kind.name)
+        }
+    }
+
+    private fun readUnvisited(bundle: Bundle): Pair<String, VisitKind>? {
+        val url = bundle.getString(UNVISITED_URL_KEY) ?: return null
+        val kind = bundle.getString(UNVISITED_KIND_KEY)
+            ?.let { name -> VisitKind.entries.firstOrNull { it.name == name } }
+            ?.takeIf { it != VisitKind.Restored }
+            ?: return null
+        return url to kind
     }
 
     private fun tearDown(web: WebView) {
@@ -1028,17 +1041,21 @@ internal class WebViewPage(
             val held = unvisited
             unvisited = when {
                 kind != null && kind != VisitKind.Restored -> url to kind
-                reloaded || kind == VisitKind.Restored -> held
-                isReload && held != null -> url to held.second
+                reloaded -> held
+                (isReload || kind == VisitKind.Restored) && held != null -> url to held.second
+                kind == VisitKind.Restored -> null
                 else -> url to VisitKind.Link
             }
             return
         }
         val moved = previous == null || BrowserUrl.withoutFragment(previous) != BrowserUrl.withoutFragment(url)
-        val retried = unvisited?.takeIf { (isReload && moved) || BrowserUrl.withoutFragment(it.first) == BrowserUrl.withoutFragment(url) }?.second
+        val retried = unvisited?.takeIf {
+            ((isReload || kind == VisitKind.Restored) && moved) || BrowserUrl.withoutFragment(it.first) == BrowserUrl.withoutFragment(url)
+        }?.second
         unvisited = null
         if (isReload && retried == null) return
         val visit = when {
+            kind != null && kind != VisitKind.Restored -> kind
             retried != null -> retried
             kind != null -> kind
             previous != null && BrowserUrl.withoutFragment(previous) == BrowserUrl.withoutFragment(url) -> null
@@ -1458,6 +1475,8 @@ internal class WebViewPage(
         private const val SAVED_STATE_LIMIT = 512 * 1024
         private const val LOG_TAG = "ArdiaPages"
         private const val DESKTOP_SITE_KEY = "ardia.desktopSite"
+        private const val UNVISITED_URL_KEY = "ardia.unvisitedUrl"
+        private const val UNVISITED_KIND_KEY = "ardia.unvisitedKind"
         private const val FIT_WIDTH_DELAY_MILLIS = 300L
         private const val FIT_WIDTH_LATER_MILLIS = 2_000L
         private const val DESKTOP_FINISHED = "pageFinished"
