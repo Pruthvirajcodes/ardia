@@ -120,6 +120,7 @@ function setup(t, { arch, version = nightlyVersion, releasesWith = {}, latest = 
         RELEASE_DIST: dist,
         ARDIA_ARCH: arch,
         PUBLISH_PACKAGES_CHECKED: "1",
+        PUBLISH_HISTORY_CHECKED: "1",
         PUBLISH_TAP: "0",
         PUBLISH_LOCK: "publish-test-lock",
         GITHUB_RUN_ID: "",
@@ -349,4 +350,25 @@ test("an Intel publish takes the latest release's own appcast-x86_64.xml even wh
   assert.match(result.gh, /gh release download v0\.2\.50 -R ardia-browser\/ardia -p appcast-x86_64\.xml/);
   assert.doesNotMatch(result.gh, /release list|release download v0\.2\.49/);
   assert.match(result.out, /merged onto the published feed \(2 nightly\)/);
+});
+
+test("publish.sh refuses a release whose tag has no matching entry in official-plugins-history.json, and passes when it does", (t) => {
+  const missing = setup(t, { arch: "arm64", version: "0.2.52", releasesWith: { "v0.2.50": { "appcast.xml": armFeed } } }).run(["--dry-run"], { PUBLISH_HISTORY_CHECKED: "0" });
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.err, /official-plugins-history\.json has no matching v0\.2\.52 entry/);
+  assert.deepEqual(missing.commands, []);
+  assert.equal(missing.gh, "");
+
+  const mismatchedDir = mkdtempSync(join(tmpdir(), "ac-publish-history-"));
+  t.after(() => rmSync(mismatchedDir, { recursive: true, force: true }));
+  const mismatchedHistory = join(mismatchedDir, "history.json");
+  writeFileSync(mismatchedHistory, JSON.stringify({ version: 1, plugins: { cli: [{ release: "v0.2.52", version: "0.0.1", artifact: "0".repeat(64) }] } }));
+  const mismatched = setup(t, { arch: "arm64", version: "0.2.52", releasesWith: { "v0.2.50": { "appcast.xml": armFeed } } }).run(["--dry-run"], { PUBLISH_HISTORY_CHECKED: "0", OFFICIAL_PLUGINS_HISTORY: mismatchedHistory });
+  assert.notEqual(mismatched.status, 0);
+  assert.match(mismatched.err, /official-plugins-history\.json has no matching v0\.2\.52 entry/);
+  assert.deepEqual(mismatched.commands, []);
+
+  const recorded = setup(t, { arch: "arm64", version: nightlyVersion, releasesWith: { "v0.2.50": { "appcast.xml": armFeed }, nightly: {} } }).run(["--dry-run"], { PUBLISH_HISTORY_CHECKED: "0" });
+  assert.equal(recorded.status, 0, recorded.err + recorded.out);
+  assert.match(recorded.out, new RegExp(`PASS {2}v${nightlyVersion.replaceAll(".", "\\.")} is recorded in official-plugins-history\\.json`));
 });
