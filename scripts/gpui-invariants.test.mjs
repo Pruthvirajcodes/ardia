@@ -1252,6 +1252,8 @@ function statementBlock(blank, at) {
   return [from, to];
 }
 
+const directConstructionPrefix = /^(?:(?:unsafe\s*\{|try(?:[!?]|\b)|await\b|msg_send!\[|\[|\([\w\s*<>:&?]+\)|[\w:]+::)\s*)*$/;
+
 function boundField(blank, from, matchIndex) {
   const prefix = blank.slice(from, matchIndex);
   let cut = 0;
@@ -1271,6 +1273,7 @@ function boundField(blank, from, matchIndex) {
     break;
   }
   if (eq < 0) return null;
+  if (!directConstructionPrefix.test(statement.slice(eq + 1).trim())) return null;
   const lhs = statement.slice(0, eq).trim();
   const decl = /(?:^|[\s;{}])(?:let\s+(?:mut\s+)?|var\s+)(\w+)\s*(?::[^=]+)?$/.exec(lhs);
   if (decl) return decl[1];
@@ -1375,6 +1378,8 @@ test("the text field rule binds enabled settings to the field, handles unsafe bi
   assert.deepEqual(wrappingTextFields("fn f() {\n  let field = unsafe { NSTextField::new(mtm) };\n  field.setUsesSingleLineMode(true);\n  field.cell().unwrap().setScrollable(true);\n}"), []);
   assert.deepEqual(wrappingTextFields("fn f() {\n  let field = unsafe { NSTextField::new(mtm) };\n  field.setUsesSingleLineMode(true);\n}"), [{ line: 2, missing: ["scrollable"] }]);
   assert.deepEqual(wrappingTextFields("fn f() {\n  let field = NSTextField::new(mtm);\n  field.setUsesSingleLineMode(true);\n  let cell = field.cell().unwrap();\n  cell.setScrollable(true);\n}"), []);
+  assert.deepEqual(wrappingTextFields("func make() {\n  let a = makeField()\n  stack.addArrangedSubview(NSTextField(frame: .zero))\n  a.usesSingleLineMode = true\n  a.cell?.isScrollable = true\n}"), [{ line: 3, missing: ["usesSingleLineMode", "scrollable"] }]);
+  assert.deepEqual(wrappingTextFields("func make() {\n  let field =\n    NSTextField(string: url)\n  field.usesSingleLineMode = true\n}"), []);
 });
 
 test("the lint rules reject the nightly regressions they target", () => {
