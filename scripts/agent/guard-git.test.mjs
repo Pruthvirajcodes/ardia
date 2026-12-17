@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { root, shared, worktree, clone, linked, guardOf, verdict, agentDir, quietEnv, rustGit, gitResult, write, commitFile, rustFixture, passingChecks, push, ownerMain, blockMessage, launch, commonOf, meadowScene, meadowCopy, fakeMeadow, brokenFixture, verdictIn, fixtureWithNewerChecksOnMain, stackedFixture, pushBase, startLayer, guardsOff, prePushRun, guardVerdictIn } from "./guard-git-fixtures.mjs";
 
 test("destructive commands stay blocked in the shared checkout and its subfolders", () => {
@@ -997,4 +997,94 @@ test("--change-base still answers when the guards are off", () => {
   assert.equal(off.status, 0, off.stderr);
   assert.equal(off.stdout, on.stdout);
   assert.match(off.stdout, /^[0-9a-f]{40}\n$/);
+});
+
+test("--disable keeps the shared pre-push hook while a sibling worktree still opts in", () => {
+  const { base, tree } = rustFixture();
+  const side = join(base, "side");
+  rustGit(tree, "worktree", "add", "-q", "-b", "side", side, "origin/main");
+  const common = commonOf(tree);
+  const hook = join(common, "hooks", "pre-push");
+  rustGit(tree, "config", "extensions.worktreeConfig", "true");
+  assert.equal(launch(tree, ["--enable"], { extra: guardsOff }).status, 0);
+  rustGit(side, "config", "--worktree", "--bool", "ardia.agentGuards", "true");
+
+  const kept = launch(tree, ["--disable"], { extra: guardsOff });
+  assert.equal(kept.status, 0, kept.stderr);
+  assert.match(kept.stderr, /worktree.*still turns the guards on/);
+  assert.ok(existsSync(hook));
+
+  rustGit(side, "config", "--worktree", "--unset-all", "ardia.agentGuards");
+  const removed = launch(tree, ["--disable"], { extra: guardsOff });
+  assert.equal(removed.status, 0, removed.stderr);
+  assert.equal(existsSync(hook), false);
+});
+
+test("--enable and --install leave a customized pre-push hook mentioning guard-launch untouched", () => {
+  const { tree } = rustFixture();
+  const hook = join(commonOf(tree), "hooks", "pre-push");
+  assert.equal(launch(tree, ["--enable"], { extra: guardsOff }).status, 0);
+  const chained = `${readFileSync(hook, "utf8")}/usr/local/bin/team-hook "$@"\n`;
+  writeFileSync(hook, chained);
+
+  assert.equal(launch(tree, ["--enable"], { extra: guardsOff }).status, 0);
+  assert.equal(readFileSync(hook, "utf8"), chained);
+  assert.equal(launch(tree, ["--install"], { extra: guardsOff }).status, 0);
+  assert.equal(readFileSync(hook, "utf8"), chained);
+});
+
+test("an explicit worktree ardia.agentGuards=false overrides repo-wide true in launcher and both guards", () => {
+  const { base, tree } = rustFixture();
+  const side = join(base, "side");
+  rustGit(tree, "worktree", "add", "-q", "-b", "side", side, "origin/main");
+  rustGit(tree, "config", "extensions.worktreeConfig", "true");
+  assert.equal(launch(tree, ["--enable"], { extra: guardsOff }).status, 0);
+  rustGit(side, "config", "--worktree", "--bool", "ardia.agentGuards", "false");
+
+  commitFile(side, "crates/ardia-ui/src/lib.rs", "pub fn worktree_opted_out() {}\n");
+  assert.equal(launch(side, ["guard-git"], { command: "git push", extra: guardsOff }).status, 0);
+  assert.equal(guardVerdictIn(side, "git push", guardsOff), "allowed");
+  assert.equal(gitResult(side, ["push", "-q", "origin", "side"], guardsOff).status, 0);
+  assert.equal(launch(side, ["guard-kill"], { command: "pkill -f cargo", extra: guardsOff }).status, 0);
+
+  assert.equal(launch(tree, ["guard-git"], { command: "git stash", extra: guardsOff }).status, 2);
+});
+
+test("cross-checkout guard-launch, per-target opt-in in compound commands, and chained git -C", () => {
+  const optedIn = rustFixture();
+  const plain = rustFixture();
+  rustGit(optedIn.tree, "config", "--bool", "ardia.agentGuards", "true");
+  commitFile(optedIn.tree, "crates/ardia-ui/src/lib.rs", "pub fn opted_push() {}\n");
+  commitFile(plain.tree, "crates/ardia-ui/src/lib.rs", "pub fn plain_push() {}\n");
+
+  const crossPush = launch(plain.tree, ["guard-git"], { command: `git -C ${optedIn.tree} push`, extra: guardsOff });
+  assert.equal(crossPush.status, 2, crossPush.stderr);
+  assert.equal(existsSync(join(commonOf(plain.tree), "hooks", "pre-push")), false);
+
+  const crossStash = launch(plain.tree, ["guard-git"], { command: `git -C ${optedIn.tree} stash`, extra: guardsOff });
+  assert.equal(crossStash.status, 2, crossStash.stderr);
+
+  const plainPushAfterOptedStatus = launch(optedIn.tree, ["guard-git"], {
+    command: `git -C ${optedIn.tree} status && git -C ${plain.tree} push`,
+    extra: guardsOff,
+  });
+  assert.equal(plainPushAfterOptedStatus.status, 0, plainPushAfterOptedStatus.stderr);
+
+  const optedPushAfterPlainStatus = launch(plain.tree, ["guard-git"], {
+    command: `git -C ${plain.tree} status && git -C ${optedIn.tree} push`,
+    extra: guardsOff,
+  });
+  assert.equal(optedPushAfterPlainStatus.status, 2, optedPushAfterPlainStatus.stderr);
+
+  const chainedPush = launch(plain.tree, ["guard-git"], {
+    command: `git -C ${dirname(optedIn.tree)} -C ${basename(optedIn.tree)} push`,
+    extra: guardsOff,
+  });
+  assert.equal(chainedPush.status, 2, chainedPush.stderr);
+
+  const chainedStash = launch(plain.tree, ["guard-git"], {
+    command: `git -C ${dirname(optedIn.tree)} -C ${basename(optedIn.tree)} stash`,
+    extra: guardsOff,
+  });
+  assert.equal(chainedStash.status, 2, chainedStash.stderr);
 });
