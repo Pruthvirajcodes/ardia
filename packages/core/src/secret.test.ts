@@ -98,6 +98,95 @@ test("withoutSecrets reads getters and keeps no live secret behind one", () => {
   assert.deepEqual(slots, [undefined]);
 });
 
+test("withoutSecrets cannot leak a secret inserted by a side-effecting or stateful getter", () => {
+  const secret = asSecret("apiToken", CANARY);
+
+  let earlierCalls = 0;
+  const mutatesEarlier: Record<string, unknown> = { a: "safe" };
+  Object.defineProperty(mutatesEarlier, "b", {
+    enumerable: true,
+    get() {
+      earlierCalls++;
+      mutatesEarlier.a = secret;
+      return "ok";
+    },
+  });
+  const outEarlier = inMode("throw", () => withoutSecrets(mutatesEarlier, "telemetry"));
+  assert.equal(earlierCalls, 1);
+  assert.notEqual(outEarlier, mutatesEarlier);
+  assert.equal(isSecret(outEarlier.a), false);
+  assert.deepEqual(outEarlier, { a: "safe", b: "ok" });
+  assert.equal(Object.getOwnPropertyDescriptor(outEarlier, "b")?.get, undefined);
+  assert.equal(inMode("throw", () => JSON.stringify(outEarlier)), '{"a":"safe","b":"ok"}');
+
+  let laterCalls = 0;
+  const mutatesLater: Record<string, unknown> = {};
+  Object.defineProperty(mutatesLater, "a", {
+    enumerable: true,
+    get() {
+      laterCalls++;
+      mutatesLater.b = secret;
+      return "ok";
+    },
+  });
+  mutatesLater.b = "safe";
+  const outLater = inMode("drop", () => withoutSecrets(mutatesLater, "telemetry"));
+  assert.equal(laterCalls, 1);
+  assert.deepEqual(outLater, { a: "ok" });
+  assert.equal("b" in outLater, false);
+
+  let alternatingCalls = 0;
+  const alternating = {
+    get value() {
+      alternatingCalls++;
+      return alternatingCalls === 1 ? "safe" : secret;
+    },
+  };
+  const outAlternating = inMode("throw", () => withoutSecrets(alternating, "telemetry"));
+  assert.equal(alternatingCalls, 1);
+  assert.notEqual(outAlternating, alternating);
+  assert.equal(outAlternating.value, "safe");
+  assert.equal(Object.getOwnPropertyDescriptor(outAlternating, "value")?.get, undefined);
+  assert.equal(inMode("throw", () => JSON.stringify(outAlternating)), '{"value":"safe"}');
+
+  let slotCalls = 0;
+  const list: unknown[] = ["safe"];
+  Object.defineProperty(list, "1", {
+    enumerable: true,
+    get() {
+      slotCalls++;
+      list[0] = secret;
+      return "ok";
+    },
+  });
+  const outList = inMode("throw", () => withoutSecrets(list, "log"));
+  assert.equal(slotCalls, 1);
+  assert.notEqual(outList, list);
+  assert.equal(isSecret(outList[0]), false);
+  assert.deepEqual(outList, ["safe", "ok"]);
+
+  const sibling: Record<string, unknown> = { x: "safe" };
+  let nestedCalls = 0;
+  const map = new Map<unknown, unknown>([
+    ["first", sibling],
+    [
+      "second",
+      {
+        get trigger() {
+          nestedCalls++;
+          sibling.x = secret;
+          return "ok";
+        },
+      },
+    ],
+  ]);
+  const outMap = inMode("throw", () => withoutSecrets(map, "log"));
+  assert.equal(nestedCalls, 1);
+  assert.notEqual(outMap, map);
+  assert.deepEqual(outMap.get("first"), { x: "safe" });
+  assert.deepEqual(outMap.get("second"), { trigger: "ok" });
+});
+
 test("withoutSecrets scrubs maps, sets, and errors", () => {
   const secret = asSecret("apiToken", CANARY);
   const map = new Map<unknown, unknown>([["a", secret], ["b", 1], [secret, "key"]]);
@@ -116,6 +205,8 @@ test("withoutSecrets scrubs maps, sets, and errors", () => {
   assert.equal(error.token, secret);
   const untouched = new Map([["a", 1]]);
   assert.equal(withoutSecrets(untouched, "log"), untouched);
+  const cleanError = new Error("clean");
+  assert.equal(withoutSecrets(cleanError, "log"), cleanError);
 });
 
 test("two secrets are the same when their kind and text are", () => {

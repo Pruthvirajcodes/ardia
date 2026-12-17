@@ -3047,22 +3047,41 @@ const isPlain = (value        ) => {
 
 const scrubbable = (value        ) => Array.isArray(value) || isPlain(value) || value instanceof Map || value instanceof Set || value instanceof Error;
 
-function holdsSecret(value         , seen                 )          {
+function needsScrub(value         , seen                 )          {
   if (isSecret(value)) return true;
   if (!value || typeof value !== "object" || seen.has(value) || !scrubbable(value)) return false;
   seen.add(value);
   if (value instanceof Map) {
-    for (const [key, item] of value) if (holdsSecret(key, seen) || holdsSecret(item, seen)) return true;
+    for (const [key, item] of value) if (needsScrub(key, seen) || needsScrub(item, seen)) return true;
     return false;
   }
-  if (value instanceof Set || Array.isArray(value)) {
-    for (const item of value) if (holdsSecret(item, seen)) return true;
+  if (value instanceof Set) {
+    for (const item of value) if (needsScrub(item, seen)) return true;
+    return false;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      const field = Object.getOwnPropertyDescriptor(value, i);
+      if (!field) {
+        if (i in value) return true;
+        continue;
+      }
+      if (!("value" in field)) {
+        if (field.get) return true;
+        continue;
+      }
+      if (needsScrub(field.value, seen)) return true;
+    }
     return false;
   }
   for (const key of Reflect.ownKeys(value)) {
     const field = Object.getOwnPropertyDescriptor(value, key);
-    if (!field || !("value" in field || field.enumerable)) continue;
-    if (holdsSecret("value" in field ? field.value : Reflect.get(value, key), seen)) return true;
+    if (!field) continue;
+    if (!("value" in field)) {
+      if (field.enumerable && field.get) return true;
+      continue;
+    }
+    if (needsScrub(field.value, seen)) return true;
   }
   return false;
 }
@@ -3096,7 +3115,7 @@ function scrub(value         , where              , copies                      
   if (Array.isArray(value)) {
     const out            = [];
     copies.set(value, out);
-    for (const item of value) out.push(scrub(item, where, copies));
+    for (let i = 0; i < value.length; i++) out.push(scrub(value[i], where, copies));
     return out;
   }
   const out = Object.create(Object.getPrototypeOf(value))                                ;
@@ -3121,7 +3140,7 @@ function scrub(value         , where              , copies                      
 }
 
 function withoutSecrets   (value   , where              )    {
-  if (!holdsSecret(value, new WeakSet())) return value;
+  if (!needsScrub(value, new WeakSet())) return value;
   return scrub(value, where, new WeakMap())     ;
 }
 
