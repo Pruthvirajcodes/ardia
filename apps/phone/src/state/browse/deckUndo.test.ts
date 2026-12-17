@@ -772,20 +772,40 @@ test("navigating to a new page with an omitted or null faviconImage clears the p
   t.mock.method(tabs, "onTabWritesStalled", () => undefined);
   browse.startBrowser();
   const png = "data:image/png;base64,iVBORw0KGgo=";
+  const base: PageState = {
+    url: "http://192.168.1.1/",
+    title: "Router",
+    progress: 1,
+    isLoading: false,
+    canGoBack: false,
+    canGoForward: false,
+    faviconUrl: null,
+    themeColor: null,
+    backgroundColor: null,
+    security: "insecure",
+    failure: null,
+    pageZoom: 1,
+    isDesktopSite: false,
+    scrollDirection: "up",
+    isScrolledToTop: true,
+    blockedRequests: 0,
+    isLive: true,
+    isPrivate: false,
+  };
 
-  browse.pageStateChanged("b", { title: "Router", isLoading: false, faviconImage: png, faviconTone: "darkOnClear" } as PageState);
+  browse.pageStateChanged("b", { ...base, faviconImage: png, faviconTone: "darkOnClear" });
   assert.deepEqual(pageIcons.get("b"), { image: png, tone: "darkOnClear" });
 
-  browse.pageStateChanged("b", { title: "Other", isLoading: true } as PageState);
+  browse.pageStateChanged("b", { ...base, title: "Other", isLoading: true });
   assert.equal(pageIcons.has("b"), false);
 
-  browse.pageStateChanged("b", { title: "Router", isLoading: false, faviconImage: png, faviconTone: "opaque" } as PageState);
+  browse.pageStateChanged("b", { ...base, faviconImage: png, faviconTone: "opaque" });
   assert.deepEqual(pageIcons.get("b"), { image: png, tone: "opaque" });
-  browse.pageStateChanged("b", { title: "Other", isLoading: true, faviconImage: null, faviconTone: null } as PageState);
+  browse.pageStateChanged("b", { ...base, title: "Other", isLoading: true, faviconImage: null, faviconTone: null });
   assert.equal(pageIcons.has("b"), false);
 
-  sendPageEvent({ name: "page.state", pageId: "a", state: { title: "NAS", isLoading: false, faviconImage: png, faviconTone: "opaque" } as PageState });
+  sendPageEvent({ name: "page.state", pageId: "a", state: { ...base, title: "NAS", faviconImage: png, faviconTone: "opaque" } });
   assert.deepEqual(pageIcons.get("a"), { image: png, tone: "opaque" });
-  sendPageEvent({ name: "page.state", pageId: "a", state: { title: "Next", isLoading: true } as PageState });
+  sendPageEvent({ name: "page.state", pageId: "a", state: { ...base, title: "Next", isLoading: true } });
   assert.equal(pageIcons.has("a"), false);
 });
