@@ -416,6 +416,7 @@ test("locked cargo finds Homebrew's keg-only rustup cargo when neither PATH nor 
   assert.equal(result.stdout.trim(), "rustup-cargo");
 });
 
+<<<<<<< HEAD
 function recordlessDir(root, name, ageSeconds) {
   const dir = join(root, `ac-${name}.lock`);
   mkdirSync(dir);
@@ -536,4 +537,41 @@ test("a holder's cleanup leaves alone the lock dir and record of a caller that t
   assert.equal(await release(), 0);
   assert.equal(existsSync(dir), true, "the successor's lock dir is kept");
   assert.equal(readFileSync(holderFile, "utf8"), successor, "the successor's record is kept");
+});
+
+test("commands run under locked keep the caller's SIGINT disposition and receive forwarded INT", { skip: !canLock && "needs lockf or flock" }, async (t) => {
+  const { root, env } = lockRoot(t);
+  const sigint = spawnSync(locked, ["perflab", "--wait", "10", "--", "python3", "-I", "-c", "import signal; print('IGN' if signal.getsignal(signal.SIGINT) == signal.SIG_IGN else 'DFL')"], {
+    env,
+    encoding: "utf8",
+    timeout: 20_000,
+  });
+  assert.equal(sigint.status, 0, sigint.stderr);
+  assert.equal(sigint.stdout.trim(), "DFL", `expected SIG_DFL, got ${sigint.stdout.trim()}`);
+
+  const ignored = spawnSync(
+    "python3",
+    ["-I", "-c", "import signal, subprocess, sys; signal.signal(signal.SIGINT, signal.SIG_IGN); sys.exit(subprocess.call(sys.argv[1:]))", locked, "perflab", "--wait", "10", "--", "python3", "-I", "-c", "import signal; print('IGN' if signal.getsignal(signal.SIGINT) == signal.SIG_IGN else 'DFL')"],
+    { env, encoding: "utf8", timeout: 20_000 },
+  );
+  assert.equal(ignored.status, 0, ignored.stderr);
+  assert.equal(ignored.stdout.trim(), "IGN", `expected SIG_IGN when caller ignored SIGINT, got ${ignored.stdout.trim()}`);
+
+  const ready = join(root, "int-ready");
+  const caught = join(root, "int-caught");
+  const gate = join(root, "int-gate");
+  assert.equal(spawnSync("mkfifo", [gate]).status, 0);
+  const script = join(root, "catch-int.sh");
+  writeFileSync(script, `#!/bin/bash\ntrap 'echo caught > "${caught}"; exit 0' INT\nexec 3<>"${gate}"\necho $$ > "${ready}"\nread -r _ <&3\n`);
+  const runner = spawn(locked, ["perflab", "--wait", "10", "--", "bash", script], { env, stdio: "ignore", detached: true });
+  const exited = new Promise((resolve) => runner.once("exit", (code, signal) => resolve(code ?? signal)));
+  t.after(() => signalGroup(runner.pid, "SIGKILL"));
+  await until(() => existsSync(ready), 10_000, "the command under locked to install its INT trap");
+  const holderFile = join(root, "ac-perflab.holder");
+  await until(() => existsSync(holderFile) && /^keeper \d+ \d+ \d+/m.test(readFileSync(holderFile, "utf8")), 10_000, "locked to record its inner keeper pid");
+  const innerPid = Number(readFileSync(holderFile, "utf8").match(/^keeper \d+ (\d+) \d+/m)[1]);
+  process.kill(innerPid, "SIGINT");
+  await until(() => existsSync(caught), 5_000, "the bash command under locked to receive forwarded SIGINT");
+  assert.equal(readFileSync(caught, "utf8").trim(), "caught");
+  assert.equal(await exited, 130);
 });
