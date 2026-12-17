@@ -1088,3 +1088,54 @@ test("cross-checkout guard-launch, per-target opt-in in compound commands, and c
   });
   assert.equal(chainedStash.status, 2, chainedStash.stderr);
 });
+
+test("guard-launch exits without spawning python3 for ordinary commands in non-opted-in clones", () => {
+  const { base, tree } = rustFixture();
+  const fakeBin = join(base, "no-python");
+  mkdirSync(fakeBin, { recursive: true });
+  writeFileSync(join(fakeBin, "python3"), "#!/bin/sh\necho python3-invoked >&2\nexit 99\n", { mode: 0o755 });
+  const env = { ...guardsOff, PATH: `${fakeBin}:${process.env.PATH}` };
+  for (const command of ["echo hi", "git status", "git push"]) {
+    const result = launch(tree, ["guard-git"], { command, extra: env });
+    assert.equal(result.status, 0, `${command}: ${result.stderr}`);
+    assert.doesNotMatch(result.stderr, /python3-invoked/);
+  }
+});
+
+test("global ardia.agentGuards=true does not block destructive git commands in unrelated repos", () => {
+  const { base, tree } = rustFixture();
+  const globalConfig = join(base, "gitconfig");
+  writeFileSync(globalConfig, "[ardia]\n\tagentGuards = true\n");
+  const unrelated = join(base, "unrelated");
+  mkdirSync(unrelated, { recursive: true });
+  rustGit(unrelated, "init", "-q", "-b", "main");
+  write(unrelated, "README.md", "other repo\n");
+  rustGit(unrelated, "add", "README.md");
+  rustGit(unrelated, "commit", "-q", "-m", "init");
+  const globalEnv = { ...guardsOff, GIT_CONFIG_GLOBAL: globalConfig };
+  for (const command of [`git -C ${unrelated} stash`, `git -C ${unrelated} reset --hard`]) {
+    assert.equal(launch(tree, ["guard-git"], { command, extra: globalEnv }).status, 0, command);
+  }
+  assert.equal(launch(tree, ["guard-git"], { command: `git -C ${tree} stash`, extra: globalEnv }).status, 2);
+});
+
+test("--enable upgrades an older Ardia-managed pre-push hook and ARDIA_GUARD_COMMON_DIR still guards from outside a repo", () => {
+  const { base, tree } = rustFixture();
+  const common = commonOf(tree);
+  const hook = join(common, "hooks", "pre-push");
+  mkdirSync(join(common, "hooks"), { recursive: true });
+  const legacyHook = '#!/bin/sh\nlauncher="$(git rev-parse --git-common-dir)/ardia-guard/guard-launch"\n[ -x "$launcher" ] || exit 0\nexec "$launcher" guard-git --pre-push "$@"\n';
+  writeFileSync(hook, legacyHook, { mode: 0o755 });
+  assert.equal(launch(tree, ["--enable"], { extra: guardsOff }).status, 0);
+  assert.match(readFileSync(hook, "utf8"), /--path-format=absolute/);
+
+  const outside = join(base, "outside");
+  mkdirSync(outside, { recursive: true });
+  const guarded = spawnSync("python3", [guardOf(tree)], {
+    cwd: outside,
+    input: JSON.stringify({ tool_input: { command: `git -C ${tree} stash` }, cwd: outside }),
+    encoding: "utf8",
+    env: quietEnv({ ...guardsOff, ARDIA_GUARD_COMMON_DIR: common }),
+  });
+  assert.equal(guarded.status, 2, guarded.stderr);
+});

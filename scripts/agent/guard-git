@@ -78,14 +78,40 @@ def common_dir_of(directory):
     return result
 
 
+def common_dir_guard_config(common_dir):
+    if not common_dir:
+        return None
+    key = ("git-dir", os.path.realpath(common_dir))
+    if key in _GUARD_CONFIG_CACHE:
+        return _GUARD_CONFIG_CACHE[key]
+    result = None
+    try:
+        setting = subprocess.run(
+            ["git", "--git-dir", common_dir, "config", "--bool", "--get", "ardia.agentGuards"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if setting.returncode == 0:
+            result = setting.stdout.strip() == "true"
+    except Exception:
+        result = None
+    _GUARD_CONFIG_CACHE[key] = result
+    return result
+
+
 def target_guarded(directory):
     if os.environ.get("ARDIA_AGENT_GUARDS") == "1":
         return True
     setting = effective_guard_config(directory)
     if setting is not None:
         return setting
+    target_common = common_dir_of(directory)
+    launched_for = os.environ.get("ARDIA_GUARD_COMMON_DIR")
+    if launched_for and (target_common is None or target_common == os.path.realpath(launched_for)):
+        if common_dir_guard_config(launched_for) is True:
+            return True
     if effective_guard_config(cwd) is True:
-        target_common = common_dir_of(directory)
         cwd_common = common_dir_of(cwd)
         if target_common is not None and target_common == cwd_common:
             return True
@@ -486,6 +512,11 @@ def shared_git_dir():
     return absolute_git_path(own_checkout, "--git-common-dir")
 
 
+def is_ardia_checkout(directory):
+    top = absolute_git_path(directory, "--show-toplevel")
+    return top is not None and os.path.isfile(os.path.join(top, "scripts", "agent", "guard-git"))
+
+
 def is_shared_checkout(directory, shared):
     existing = nearest_existing(directory)
     if existing is None:
@@ -495,7 +526,7 @@ def is_shared_checkout(directory, shared):
         return False
     if shared is not None and own == shared:
         return True
-    if effective_guard_config(existing) is True:
+    if effective_guard_config(existing) is True and is_ardia_checkout(existing):
         common = common_dir_of(existing)
         return common is not None and own == common
     return False
