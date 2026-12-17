@@ -3060,6 +3060,9 @@ function needsScrub(value         , seen                 )          {
     return false;
   }
   if (Array.isArray(value)) {
+    if (Object.getPrototypeOf(value) !== Array.prototype) return true;
+    const iterator = Object.getOwnPropertyDescriptor(value, Symbol.iterator);
+    if (iterator && (!("value" in iterator) || iterator.value !== Array.prototype[Symbol.iterator])) return true;
     for (let i = 0; i < value.length; i++) {
       const field = Object.getOwnPropertyDescriptor(value, i);
       if (!field) {
@@ -3124,7 +3127,8 @@ function scrub(value         , where              , copies                      
     const field = Object.getOwnPropertyDescriptor(value, key);
     if (!field) continue;
     const data = "value" in field;
-    if (!data && !field.enumerable) {
+    const errorStack = !data && !field.enumerable && value instanceof Error && key === "stack" && Boolean(field.get);
+    if (!data && !field.enumerable && !errorStack) {
       Object.defineProperty(out, key, field);
       continue;
     }
@@ -3134,7 +3138,7 @@ function scrub(value         , where              , copies                      
       continue;
     }
     const kept = scrub(item, where, copies);
-    Object.defineProperty(out, key, data ? { ...field, value: kept } : { value: kept, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(out, key, data ? { ...field, value: kept } : { value: kept, writable: true, enumerable: Boolean(field.enumerable), configurable: true });
   }
   return out;
 }

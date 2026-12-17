@@ -209,6 +209,57 @@ test("withoutSecrets scrubs maps, sets, and errors", () => {
   assert.equal(withoutSecrets(cleanError, "log"), cleanError);
 });
 
+test("withoutSecrets copies arrays with custom iterators into plain arrays without invoking the iterator", () => {
+  const secret = asSecret("apiToken", CANARY);
+  let iteratorCalls = 0;
+  const list: unknown[] = [1];
+  Object.defineProperty(list, Symbol.iterator, {
+    value() {
+      iteratorCalls++;
+      return [secret][Symbol.iterator]();
+    },
+  });
+  const out = inMode("throw", () => withoutSecrets(list, "log"));
+  assert.equal(iteratorCalls, 0);
+  assert.notEqual(out, list);
+  assert.deepEqual([...out], [1]);
+  assert.equal(Object.getOwnPropertyDescriptor(out, Symbol.iterator), undefined);
+
+  let getterCalls = 0;
+  const getterIter: unknown[] = [2];
+  Object.defineProperty(getterIter, Symbol.iterator, {
+    get() {
+      getterCalls++;
+      return () => [secret][Symbol.iterator]();
+    },
+  });
+  const outGetter = inMode("throw", () => withoutSecrets(getterIter, "log"));
+  assert.equal(getterCalls, 0);
+  assert.notEqual(outGetter, getterIter);
+  assert.deepEqual([...outGetter], [2]);
+});
+
+test("withoutSecrets preserves Error stack when an Error is copied alongside a getter", () => {
+  const error = new Error("boom");
+  const expectedStack = error.stack;
+  assert.equal(typeof expectedStack, "string");
+  const input = {
+    error,
+    get tag() {
+      return "ok";
+    },
+  };
+  const out = inMode("throw", () => withoutSecrets(input, "log"));
+  assert.notEqual(out.error, error);
+  assert.ok(out.error instanceof Error);
+  assert.equal(out.error.message, "boom");
+  assert.equal(out.error.stack, expectedStack);
+  const stackDesc = Object.getOwnPropertyDescriptor(out.error, "stack");
+  assert.equal(stackDesc?.enumerable, false);
+  assert.equal(stackDesc?.get, undefined);
+  assert.equal(stackDesc?.value, expectedStack);
+});
+
 test("two secrets are the same when their kind and text are", () => {
   assert.ok(sameSecret(asSecret("oauthToken", CANARY), asSecret("oauthToken", CANARY)));
   assert.ok(!sameSecret(asSecret("oauthToken", CANARY), asSecret("apiToken", CANARY)));
