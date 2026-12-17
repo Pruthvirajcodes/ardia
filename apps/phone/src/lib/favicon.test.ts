@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { normalizeState } from "../../../../packages/phone/src/normalize.ts";
 import { faviconBacking, faviconCandidates, firstUsable, monogram, monogramHash, monogramHost, monogramLetter, monogramTint, pageFaviconFromState, preferredFavicon, tileGradient, usableLook } from "./favicon.ts";
 
 test("a page's own icon comes first, then the site's favicon.ico", () => {
@@ -89,4 +90,16 @@ test("blank, failed, or non-PNG page icons are ignored", () => {
   assert.equal(pageFaviconFromState({ faviconImage: null, faviconTone: null, failure: null }), null);
   assert.equal(preferredFavicon(null, false), null);
   assert.equal(preferredFavicon({ image: "https://example.com/a.png", tone: "opaque" }, false), null);
+});
+
+test("normalizeState defaults stripped faviconImage and faviconTone fields to null", () => {
+  const png = "data:image/png;base64,iVBORw0KGgo=";
+  const base = { title: "Router", progress: 1, isLoading: false, canGoBack: false, canGoForward: false };
+  const withIcon = normalizeState({ ...base, faviconImage: png, faviconTone: "darkOnClear" }, false);
+  assert.equal(withIcon.faviconImage, png);
+  assert.equal(withIcon.faviconTone, "darkOnClear");
+  const stripped = normalizeState(base, false);
+  assert.equal(stripped.faviconImage, null);
+  assert.equal(stripped.faviconTone, null);
+  assert.equal(pageFaviconFromState(stripped), null);
 });

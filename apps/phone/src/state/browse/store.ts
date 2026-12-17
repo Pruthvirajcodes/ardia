@@ -1525,7 +1525,7 @@ function scheduleSnapshot(id: string, tries = SNAPSHOT_RETRIES) {
 function syncPageIcon(id: string, state: PageState) {
   const icon = pageFaviconFromState(state);
   if (icon) storeIcon(id, icon);
-  else if (state.failure || state.faviconImage === null) clearIcon(id);
+  else clearIcon(id);
 }
 
 function backgroundPageState(id: string, state: PageState) {

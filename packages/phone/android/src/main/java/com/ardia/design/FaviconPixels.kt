@@ -126,7 +126,7 @@ object FaviconPixels {
     }
 
     fun prepare(bitmap: Bitmap, preparedSide: Int = PREPARED_SIDE): Bitmap? {
-        if (bitmap.isRecycled || bitmap.width < MINIMUM_SIDE || bitmap.height <= 0) return null
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0 || maxOf(bitmap.width, bitmap.height) < MINIMUM_SIDE) return null
         val longest = maxOf(bitmap.width, bitmap.height)
         if (longest <= preparedSide) return bitmap
         val scale = preparedSide.toFloat() / longest

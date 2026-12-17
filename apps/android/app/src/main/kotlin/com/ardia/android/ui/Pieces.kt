@@ -47,6 +47,9 @@ import com.ardia.design.HttpFaviconFetcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.util.concurrent.TimeUnit
 
 object Bar {
     val height = 56.dp
@@ -113,6 +116,7 @@ object FaviconCache {
     private val missing = HashSet<String>()
     private val liveIcons = PageIconStore<ImageBitmap>(128)
     private val fetcher by lazy { HttpFaviconFetcher() }
+    private val client by lazy { OkHttpClient.Builder().callTimeout(8, TimeUnit.SECONDS).build() }
 
     val pageIcons: StateFlow<Map<String, ImageBitmap>> = liveIcons.icons
 
@@ -142,7 +146,7 @@ object FaviconCache {
 
     fun forgetPageIcon(tabId: String) = liveIcons.forget(tabId)
 
-    suspend fun load(url: String, longestSide: Int = 0): ImageBitmap? {
+    suspend fun loadFavicon(url: String, longestSide: Int = 0): ImageBitmap? {
         memory.get(url)?.let { return it }
         if (synchronized(missing) { url in missing }) return null
         val loaded = withContext(Dispatchers.IO) {
@@ -150,6 +154,23 @@ object FaviconCache {
                 val bytes = fetcher.fetch(url) ?: return@runCatching null
                 if (bytes.size > MOST_BYTES) return@runCatching null
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size, sampledFor(bytes, longestSide))?.asImageBitmap()
+            }.getOrNull()
+        }
+        if (loaded == null) synchronized(missing) { missing.add(url) } else memory.put(url, loaded)
+        return loaded
+    }
+
+    suspend fun load(url: String, longestSide: Int = 0): ImageBitmap? {
+        memory.get(url)?.let { return it }
+        if (synchronized(missing) { url in missing }) return null
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching {
+                client.newCall(Request.Builder().url(url).build()).execute().use { response ->
+                    if (!response.isSuccessful) return@use null
+                    val bytes = response.body?.bytes() ?: return@use null
+                    if (bytes.size > MOST_BYTES) return@use null
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, sampledFor(bytes, longestSide))?.asImageBitmap()
+                }
             }.getOrNull()
         }
         if (loaded == null) synchronized(missing) { missing.add(url) } else memory.put(url, loaded)
@@ -181,7 +202,7 @@ fun Favicon(iconUrl: String?, pageUrl: String?, size: Dp = 16.dp, live: ImageBit
     val source = iconUrl ?: fallbackFavicon(pageUrl)
     var image by remember(source) { mutableStateOf(source?.let(FaviconCache::cached)) }
     LaunchedEffect(source, own) {
-        if (own == null && image == null && source != null) image = FaviconCache.load(source)
+        if (own == null && image == null && source != null) image = FaviconCache.loadFavicon(source)
     }
     val shown = own ?: image
     if (shown != null) {
