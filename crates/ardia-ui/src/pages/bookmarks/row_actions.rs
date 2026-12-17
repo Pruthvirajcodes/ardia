@@ -11,7 +11,8 @@ use crate::host::UiHost;
 use crate::look::Palette;
 use crate::primitives::controls::{IconButton, focus_ring, keyboard_focus, presses_focused_button};
 use crate::primitives::icons::Icon;
-use crate::scale::px;
+
+type OpenRowMenu = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
 
 #[derive(IntoElement)]
 struct RowMoreButton {
@@ -20,7 +21,7 @@ struct RowMoreButton {
     selected: bool,
     host: Arc<dyn UiHost>,
     p: Palette,
-    on_open: Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>,
+    on_open: OpenRowMenu,
 }
 
 impl RenderOnce for RowMoreButton {
@@ -45,7 +46,6 @@ impl RenderOnce for RowMoreButton {
             })
             .relative()
             .flex_none()
-            .rounded(px(radius::control()))
             .opacity(0.)
             .when(self.selected || focused, |style| style.opacity(1.))
             .group_hover(self.group, |style| style.opacity(1.))
