@@ -842,6 +842,29 @@ void SecondLinkDeadline(const std::string& directory) {
   assert(pacer.polls == 1);
   char trailing = 0;
   assert(recv(peer.get(), &trailing, 1, MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+  const std::string boundary = Made(directory + "/grace-boundary");
+  hand_off::Descriptor engine = HoldExclusive(boundary + "/ardia-engine.lock", Mine());
+  ScriptedPacer grace_pacer;
+  std::optional<Server> grace_server;
+  grace_pacer.on_sleep = [&] {
+    if (grace_pacer.sleeps == hand_off::kGraceMilliseconds / hand_off::kGraceRetryMilliseconds) {
+      grace_server.emplace(boundary + "/ArdiaControl.sock", 8);
+      grace_server->answer = Opens;
+    }
+  };
+  grace_pacer.on_poll = [&] {
+    if (grace_server) grace_server->Pump();
+  };
+  hand_off::EngineLock grace_lock;
+  assert(hand_off::ClaimEngine(boundary, &grace_lock).verdict == hand_off::Verdict::kContinue);
+  int grace_releases = 0;
+  const hand_off::Outcome grace_outcome = hand_off::HandOffAfterSingleton(
+      LaunchFor(boundary, {"https://a/"}), grace_pacer, &grace_lock, [&] { ++grace_releases; });
+  assert(grace_outcome.verdict == hand_off::Verdict::kHandedOff);
+  assert(grace_outcome.err.empty());
+  assert(grace_releases == 1);
+  assert((grace_server->lines == Strings{hand_off::OpenUrlRequest(1, "https://a/")}));
 }
 
 void Late(const std::string& directory) {
