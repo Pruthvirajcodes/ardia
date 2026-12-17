@@ -1,6 +1,7 @@
 pub mod edits;
 pub mod model;
 pub mod open;
+mod row_actions;
 
 use crate::primitives::tokens::typography::TextRole;
 use std::cell::OnceCell;
@@ -1434,23 +1435,16 @@ fn bookmark_row(
                 .text_color(p.text_tertiary)
                 .child(row.detail.clone()),
         )
-        .child(
-            div()
-                .flex_none()
-                .opacity(0.)
-                .when(row.selected, |style| style.opacity(1.))
-                .group_hover(group, |style| style.opacity(1.))
-                .child(
-                    IconButton::new(("bookmark-more", row.index), Icon::Ellipsis, &p)
-                        .size(ardia_theme::tokens::icon_button::L)
-                        .glyph(crate::primitives::controls::ROW_GLYPH)
-                        .tooltip("More actions", &p)
-                        .on_click(move |_, window, cx| {
-                            let at = window.mouse_position();
-                            more.open_row_menu(&more_id, selected, &more_list, at, window, cx);
-                        }),
-                ),
-        )
+        .child(row_actions::more_button(
+            row.index,
+            group,
+            row.selected,
+            ctx.host.clone(),
+            p,
+            move |at, window, cx| {
+                more.open_row_menu(&more_id, selected, &more_list, at, window, cx);
+            },
+        ))
         .when(row.line_above, |this| this.child(line(true)))
         .when(row.line_below, |this| this.child(line(false)))
         .child(probe.marker())
