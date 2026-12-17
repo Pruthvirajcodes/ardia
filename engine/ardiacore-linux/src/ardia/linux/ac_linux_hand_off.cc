@@ -362,6 +362,10 @@ std::string WaitProblem(Ready ready, std::string_view waiting) {
 bool SendAll(int fd, std::string_view data, Pacer& pacer, int64_t deadline, std::string* problem) {
   size_t sent = 0;
   while (sent < data.size()) {
+    if (deadline - pacer.Now() <= 0) {
+      *problem = WaitProblem(Ready::kTimedOut, "it didn't take the links");
+      return false;
+    }
     const ssize_t count = send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
     if (count > 0) {
       sent += static_cast<size_t>(count);

@@ -773,6 +773,77 @@ void Fragments(const std::string& directory, int64_t step, bool in_time) {
   }
 }
 
+void SecondLinkDeadline(const std::string& directory) {
+  const Strings urls = {"https://a/", "https://b/"};
+
+  Running late(directory + "/late", Mine());
+  late.server.answer = BeforeBatches;
+  late.pacer.on_poll = [&] {
+    late.server.Pump();
+    if (late.server.lines.size() == 2 && late.pacer.now == kStart) {
+      late.pacer.now += hand_off::kWaitMilliseconds;
+    }
+  };
+  const hand_off::Outcome timed_out = late.HandOff(urls);
+  late.server.answer = nullptr;
+  late.server.Pump();
+  assert(timed_out.verdict == hand_off::Verdict::kFailed);
+  assert((late.server.lines == Strings{hand_off::OpenUrlsRequest(1, urls), hand_off::OpenUrlRequest(2, urls[0])}));
+  assert(timed_out.err == "Ardia hand-off: Another Ardia (pid " + std::to_string(getpid()) + ") is running with " +
+                              directory +
+                              "/late, but it opened only 1 of 2 links, because it didn't take the links within 15 seconds.");
+
+  Running on_time(directory + "/on-time", Mine());
+  on_time.server.answer = BeforeBatches;
+  on_time.pacer.on_poll = [&] {
+    on_time.server.Pump();
+    if (on_time.server.lines.size() == 2 && on_time.pacer.now == kStart) {
+      on_time.pacer.now += hand_off::kWaitMilliseconds - 1;
+    }
+  };
+  const hand_off::Outcome opened = on_time.HandOff(urls);
+  assert(opened.verdict == hand_off::Verdict::kHandedOff);
+  assert(opened.err.empty());
+  assert(opened.out == "Ardia hand-off: Another Ardia (pid " + std::to_string(getpid()) + ") is running with " +
+                           directory + "/on-time, so it opened the 2 links.");
+  assert((on_time.server.lines == Strings{hand_off::OpenUrlsRequest(1, urls), hand_off::OpenUrlRequest(2, urls[0]),
+                                          hand_off::OpenUrlRequest(3, urls[1])}));
+
+  int pair[2] = {-1, -1};
+  assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0);
+  hand_off::Descriptor client(pair[0]);
+  hand_off::Descriptor peer(pair[1]);
+  const int small_buffer = 4096;
+  setsockopt(client.get(), SOL_SOCKET, SO_SNDBUF, &small_buffer, sizeof(small_buffer));
+  const std::string filler(4096, 'x');
+  size_t filled = 0;
+  for (;;) {
+    const ssize_t written = send(client.get(), filler.data(), filler.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (written > 0) {
+      filled += static_cast<size_t>(written);
+      continue;
+    }
+    assert(written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+    break;
+  }
+  ScriptedPacer pacer;
+  pacer.on_poll = [&] {
+    char drain[4096];
+    while (filled > 0) {
+      const ssize_t read_bytes = recv(peer.get(), drain, std::min(sizeof(drain), filled), MSG_DONTWAIT);
+      assert(read_bytes > 0);
+      filled -= static_cast<size_t>(read_bytes);
+    }
+    pacer.now += hand_off::kWaitMilliseconds;
+  };
+  const hand_off::Sent waited = hand_off::SendUrls(client.get(), {"https://a/"}, pacer, kStart + hand_off::kWaitMilliseconds);
+  assert(waited.opened == 0);
+  assert(waited.problem == "it didn't take the links within 15 seconds");
+  assert(pacer.polls == 1);
+  char trailing = 0;
+  assert(recv(peer.get(), &trailing, 1, MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+}
+
 void Late(const std::string& directory) {
   hand_off::Descriptor engine = HoldExclusive(directory + "/ardia-engine.lock", Mine());
   ScriptedPacer pacer;
@@ -2389,6 +2460,8 @@ int main(int argc, char** argv) {
     Fragments(directory, 9000, false);
   } else if (scenario == "fragments") {
     Fragments(directory, 3000, true);
+  } else if (scenario == "second-link-deadline") {
+    SecondLinkDeadline(directory);
   } else if (scenario == "late") {
     Late(directory);
   } else if (scenario == "never-bound") {
