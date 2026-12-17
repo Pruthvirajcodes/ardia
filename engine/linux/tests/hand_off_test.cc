@@ -863,7 +863,7 @@ void SecondLinkDeadline(const std::string& directory) {
   assert((late.server.lines == Strings{hand_off::OpenUrlsRequest(1, urls), hand_off::OpenUrlRequest(2, urls[0])}));
   assert(timed_out.err == "Ardia hand-off: Another Ardia (pid " + std::to_string(getpid()) + ") is running with " +
                               directory +
-                              "/late, but it opened only 1 of 2 links, because it didn't take the links within 15 seconds.");
+                              "/late, but it accepted only 1 of 2 links, because it didn't take the links within 15 seconds.");
 
   Running on_time(directory + "/on-time", Mine());
   on_time.server.answer = BeforeBatches;
@@ -877,7 +877,7 @@ void SecondLinkDeadline(const std::string& directory) {
   assert(opened.verdict == hand_off::Verdict::kHandedOff);
   assert(opened.err.empty());
   assert(opened.out == "Ardia hand-off: Another Ardia (pid " + std::to_string(getpid()) + ") is running with " +
-                           directory + "/on-time, so it opened the 2 links.");
+                           directory + "/on-time, so it accepted the 2 links.");
   assert((on_time.server.lines == Strings{hand_off::OpenUrlsRequest(1, urls), hand_off::OpenUrlRequest(2, urls[0]),
                                           hand_off::OpenUrlRequest(3, urls[1])}));
 
@@ -914,6 +914,29 @@ void SecondLinkDeadline(const std::string& directory) {
   assert(pacer.polls == 1);
   char trailing = 0;
   assert(recv(peer.get(), &trailing, 1, MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+  const std::string boundary = Made(directory + "/grace-boundary");
+  hand_off::Descriptor engine = HoldExclusive(boundary + "/ardia-engine.lock", Mine());
+  ScriptedPacer grace_pacer;
+  std::optional<Server> grace_server;
+  grace_pacer.on_sleep = [&] {
+    if (grace_pacer.sleeps == hand_off::kGraceMilliseconds / hand_off::kGraceRetryMilliseconds) {
+      grace_server.emplace(boundary + "/ArdiaControl.sock", 8);
+      grace_server->answer = Opens;
+    }
+  };
+  grace_pacer.on_poll = [&] {
+    if (grace_server) grace_server->Pump();
+  };
+  hand_off::EngineLock grace_lock;
+  assert(hand_off::ClaimEngine(boundary, &grace_lock).verdict == hand_off::Verdict::kContinue);
+  int grace_releases = 0;
+  const hand_off::Outcome grace_outcome = hand_off::HandOffAfterSingleton(
+      LaunchFor(boundary, {"https://a/"}), grace_pacer, &grace_lock, [&] { ++grace_releases; });
+  assert(grace_outcome.verdict == hand_off::Verdict::kHandedOff);
+  assert(grace_outcome.err.empty());
+  assert(grace_releases == 1);
+  assert((grace_server->lines == Strings{hand_off::OpenUrlRequest(1, "https://a/")}));
 }
 
 void Late(const std::string& directory) {
