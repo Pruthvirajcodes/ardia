@@ -761,6 +761,8 @@ impl RenderOnce for BookmarksPage {
             &query,
             &folder_title,
             folder,
+            window,
+            cx,
         );
         div()
             .id("bookmarks-page")
@@ -1146,6 +1148,8 @@ fn list_card(
     query: &str,
     folder_title: &str,
     folder: Option<BookmarkId>,
+    window: &Window,
+    cx: &App,
 ) -> AnyElement {
     let p = ctx.p;
     let searching = view.searching;
@@ -1195,7 +1199,7 @@ fn list_card(
             .size_full()
             .into_any_element()
         }
-        Some(tree) => rows_view(ctx, tree, &view),
+        Some(tree) => rows_view(ctx, tree, &view, window, cx),
     };
     crate::primitives::list::group_box(&p)
         .flex_1()
@@ -1228,7 +1232,13 @@ fn list_card(
         .into_any_element()
 }
 
-fn rows_view(ctx: &PageCtx, tree: &BookmarkTree, view: &ListView) -> AnyElement {
+fn rows_view(
+    ctx: &PageCtx,
+    tree: &BookmarkTree,
+    view: &ListView,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
     let listing = view.listing;
     let state = view.state;
     let listed = &listing.ids;
@@ -1238,6 +1248,7 @@ fn rows_view(ctx: &PageCtx, tree: &BookmarkTree, view: &ListView) -> AnyElement 
     let key_list = Rc::clone(listed);
     let key = format!("bookmarks-rows:{}", ctx.tab);
     let scroll = virtual_list::owned_scroll_handle(key.clone(), ctx.window.as_str());
+    virtual_list::follow_focus(&key, &scroll, &state.focus, space::M, window, cx);
     div()
         .id("bookmarks-list")
         .debug_selector(|| "bookmarks-list".into())
