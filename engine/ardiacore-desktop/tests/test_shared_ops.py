@@ -3192,8 +3192,6 @@ class LoadSignals {
   ProgressStep NoteProgressTick(double, bool) { return {}; }
  private:
   bool shows_loading_ui_ = false;
-  std::vector<bool> before_unload_calls_;
-  int close_page_calls_ = 0;
 };
 }
 #endif
