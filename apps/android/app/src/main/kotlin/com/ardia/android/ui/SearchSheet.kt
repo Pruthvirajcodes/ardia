@@ -126,7 +126,8 @@ fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<F
     var preventInline by remember(session.serial) { mutableStateOf(false) }
     var field by remember(session.serial) { mutableStateOf(TextFieldValue(session.text, TextRange(0, session.text.length))) }
     var rows by remember(session.serial) { mutableStateOf<List<Suggestion>>(emptyList()) }
-    var warmedFor by remember(session.serial) { mutableStateOf<String?>(null) }
+    var warmedFor by remember(session.serial) { mutableStateOf<SearchWarmKey?>(null) }
+    var hasRemoteRows by remember(session.serial) { mutableStateOf(false) }
     var searchScope by remember(session.serial) { mutableStateOf<SearchScopeInfo?>(null) }
     var offered by remember(session.serial) { mutableStateOf<SearchScopeInfo?>(null) }
     var closing by remember(session.serial) { mutableStateOf(false) }
@@ -155,15 +156,18 @@ fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<F
         }
         offered = runCatching { browser.store.omnibox.offeredSearchScope(query, completion) }.getOrNull()
     }
-    fun warm(query: String) {
+    fun warm(query: String, isPrivate: Boolean = incognito) {
+        val key = SearchWarmKey(query, isPrivate, preventInline)
         if (query.isBlank()) {
             rows = emptyList()
             offered = null
-            warmedFor = query
+            warmedFor = key
+            hasRemoteRows = false
             return
         }
         val local = runCatching { browser.store.omnibox.suggestWarm(query, options(browser, selected?.id, selected?.url, preventInline, noRemote)) }.getOrNull() ?: return
-        warmedFor = query
+        warmedFor = key
+        hasRemoteRows = false
         rows = local.items
         showCompletion(query, local.completion)
     }
@@ -173,6 +177,8 @@ fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<F
         typed = ""
         completion = ""
         rows = emptyList()
+        warmedFor = null
+        hasRemoteRows = false
         field = TextFieldValue("")
     }
     fun leaveScope() {
@@ -186,14 +192,18 @@ fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<F
             rows = emptyList()
             completion = ""
             offered = null
+            warmedFor = null
+            hasRemoteRows = false
             return@LaunchedEffect
         }
+        val key = SearchWarmKey(query, incognito, preventInline)
         delay(40)
         val token = CancelToken()
         try {
-            if (warmedFor != query) {
+            if (needsLocalSuggest(warmedFor, key, hasRemoteRows)) {
                 val local = browser.store.suggest(query, options(browser, selected?.id, selected?.url, preventInline, noRemote), token)
-                warmedFor = query
+                warmedFor = key
+                hasRemoteRows = false
                 rows = local.items
                 showCompletion(query, local.completion)
             }
@@ -201,6 +211,7 @@ fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<F
                 val remote = remoteSuggestions(browser, query)
                 if (remote.queries.isNotEmpty() || remote.sites.isNotEmpty()) {
                     rows = browser.store.suggest(query, options(browser, selected?.id, selected?.url, preventInline, remote), token).items
+                    hasRemoteRows = true
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -306,7 +317,11 @@ fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<F
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     IconButton(
-                        onClick = browser::toggleSearchIncognito,
+                        onClick = {
+                            val nextIncognito = !incognito
+                            browser.toggleSearchIncognito()
+                            if (searchScope == null && typed.isNotBlank()) warm(typed, isPrivate = nextIncognito)
+                        },
                         modifier = Modifier.size(44.dp, Bar.touchTarget).semantics { contentDescription = if (incognito) "Incognito, On" else "Incognito, Off" },
                     ) {
                         IncognitoMark(Bar.icon, if (incognito) scheme.primary else scheme.onSurfaceVariant, closed = incognito)
@@ -365,6 +380,8 @@ fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<F
                             typed = ""
                             completion = ""
                             rows = emptyList()
+                            warmedFor = null
+                            hasRemoteRows = false
                             field = TextFieldValue("")
                         }, width = 44.dp)
                     }
@@ -375,6 +392,11 @@ fun SearchSheet(browser: Browser, session: SearchSession, progress: Animatable<F
 }
 
 private val noRemote = RemoteSuggestions(emptyList(), emptyList())
+
+internal data class SearchWarmKey(val query: String, val incognito: Boolean, val preventInline: Boolean)
+
+internal fun needsLocalSuggest(warmedFor: SearchWarmKey?, current: SearchWarmKey, hasRemoteRows: Boolean): Boolean =
+    hasRemoteRows || warmedFor != current
 
 private fun options(browser: Browser, tabId: String?, url: String?, preventInline: Boolean, remote: RemoteSuggestions) = SuggestOptions(
     limit = 8u,

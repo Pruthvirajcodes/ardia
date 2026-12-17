@@ -1,7 +1,27 @@
 package com.ardia.android.browse
 
+import android.view.View
+import com.ardia.browser.Capture
+import com.ardia.browser.FindResult
+import com.ardia.browser.FullscreenVideo
+import com.ardia.browser.Page
+import com.ardia.browser.PageEvent
+import com.ardia.browser.PageRequest
+import com.ardia.browser.PageState
+import com.ardia.browser.PageTone
+import com.ardia.browser.ReadableContent
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -126,5 +146,89 @@ class ElementZapTest {
             assertFalse(script.contains("//"))
             assertFalse(script.contains("/*"))
         }
+    }
+
+    private class FakePage(override val id: String, url: String) : Page {
+        override val isPrivate: Boolean = false
+        val mutableState = MutableStateFlow(PageState(url = url))
+        override val state: StateFlow<PageState> = mutableState
+        override val view: StateFlow<View?> = MutableStateFlow(null)
+        override val request: StateFlow<PageRequest?> = MutableStateFlow(null)
+        override val find: StateFlow<FindResult?> = MutableStateFlow(null)
+        override val fullscreen: StateFlow<FullscreenVideo?> = MutableStateFlow(null)
+        override val events: SharedFlow<PageEvent> = MutableSharedFlow()
+
+        override fun load(url: String) = Unit
+        override fun reload() = Unit
+        override fun stop() = Unit
+        override fun goBack(): Boolean = false
+        override fun goForward(): Boolean = false
+        override fun find(text: String) = Unit
+        override fun findNext() = Unit
+        override fun findPrevious() = Unit
+        override fun endFind() = Unit
+        override fun setPageZoom(zoom: Double) = Unit
+        override fun zoomIn() = Unit
+        override fun zoomOut() = Unit
+        override fun setDesktopSite(enabled: Boolean) = Unit
+        override fun download(url: String, fileName: String?) = Unit
+        override suspend fun readableContent(): ReadableContent = error("unused")
+        override suspend fun snapshot(maxWidth: Int, windowCopy: Boolean): Capture? = null
+        override suspend fun sampleTone(topInset: Int, bottomInset: Int): PageTone? = null
+        override fun saveState(): ByteArray? = null
+        override fun close() = Unit
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun pickerEndsAndStopsPollingWhenLeavingBrowsingForDeckOrStart() = runTest(StandardTestDispatcher()) {
+        val page = FakePage("tab-1", "https://example.com/article")
+        val surfaces = MutableStateFlow(Surface.Browsing)
+        val shownPages = MutableStateFlow<Page?>(page)
+        val scripts = ArrayList<String>()
+        val controller = ElementZapController(
+            scope = backgroundScope,
+            surfaces = surfaces,
+            shownPages = shownPages,
+            elementsProvider = { null },
+            notify = {},
+            runScript = { _, script, then ->
+                scripts.add(script)
+                then(null)
+            },
+        )
+        val watcher = controller.watch()
+        runCurrent()
+
+        controller.start(page)
+        assertNotNull(controller.state.value)
+        advanceTimeBy(450)
+        val pollsBeforeDeck = scripts.count { it == ZapScripts.POLL }
+        assertTrue(pollsBeforeDeck >= 2)
+
+        surfaces.value = Surface.Deck
+        runCurrent()
+        assertNull(controller.state.value)
+        assertTrue(scripts.contains(ZapScripts.STOP))
+        val pollsAtDeck = scripts.count { it == ZapScripts.POLL }
+        advanceTimeBy(1_000)
+        assertEquals(pollsAtDeck, scripts.count { it == ZapScripts.POLL })
+
+        scripts.clear()
+        surfaces.value = Surface.Browsing
+        runCurrent()
+        controller.start(page)
+        assertNotNull(controller.state.value)
+        advanceTimeBy(250)
+        assertTrue(scripts.any { it == ZapScripts.POLL })
+
+        shownPages.value = null
+        runCurrent()
+        assertNull(controller.state.value)
+        assertTrue(scripts.contains(ZapScripts.STOP))
+        val pollsAtStart = scripts.count { it == ZapScripts.POLL }
+        advanceTimeBy(1_000)
+        assertEquals(pollsAtStart, scripts.count { it == ZapScripts.POLL })
+        watcher.cancel()
     }
 }

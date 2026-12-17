@@ -242,8 +242,7 @@ class Browser(
     fun start() {
         NativePictureInPicture.bind({ engine }, { hostActivity?.get() }, ::handlePictureInPictureEvent, ::handleVideoAssistantUsage)
         engine.onPrivateBrowsingEnded = {
-            blocking.endPrivateBrowsing()
-            reading.privateBrowsingEnded()
+            endPrivateSession()
             scope.launch { store.apply(TabAction.CloseAllPrivate) }
         }
         engine.onPageMedia = { payload -> nowPlaying.take(NativePictureInPicture.media(payload)) }
@@ -282,9 +281,9 @@ class Browser(
 
     fun visibleTabs(privately: Boolean = incognitoState.value): List<Tab> {
         val snapshot = store.snapshot.value
-        if (privately) return snapshot.privates
-        val ordered = runCatching { store.tabs.deckOrder() }.getOrDefault(snapshot.open)
-        return ordered.filter { !it.isPrivate }
+        val fallback = if (privately) snapshot.privates else snapshot.open
+        val ordered = runCatching { store.tabs.deckOrder() }.getOrDefault(fallback)
+        return orderedTabsFor(ordered, privately)
     }
 
     fun tab(id: String?): Tab? = id?.let { wanted -> store.snapshot.value.let { s -> s.open.firstOrNull { it.id == wanted } ?: s.privates.firstOrNull { it.id == wanted } } }
@@ -524,6 +523,7 @@ class Browser(
         store.apply(TabAction.Close(id))
         forgetPage(id)
         pictures.forget(id)
+        if (PrivateSessionRules.endsAfterClosingTab(tab?.isPrivate == true, store.snapshot.value.privates.size)) endPrivateSession()
         if (!wasSelected) return
         val next = store.snapshot.value.selected()?.takeIf { it.isPrivate == tab?.isPrivate }
         if (surfaceState.value == Surface.Browsing) {
@@ -537,8 +537,7 @@ class Browser(
         store.apply(if (privately) TabAction.CloseAllPrivate else TabAction.CloseAll)
         ids.forEach { forgetPage(it); pictures.forget(it) }
         if (privately) {
-            downloads.forgetPrivate()
-            reading.privateBrowsingEnded()
+            endPrivateSession()
             incognitoState.value = false
         }
     }
@@ -547,10 +546,18 @@ class Browser(
         val ids = store.snapshot.value.privates.map { it.id }
         store.apply(TabAction.CloseAllPrivate)
         ids.forEach { forgetPage(it); pictures.forget(it) }
-        downloads.forgetPrivate()
-        reading.privateBrowsingEnded()
+        endPrivateSession()
         incognitoState.value = false
         if (surfaceState.value == Surface.Browsing) showDeck()
+    }
+
+    private fun endPrivateSession() {
+        PrivateSessionRules.clearAll(
+            endBlocking = blocking::endPrivateBrowsing,
+            forgetDownloads = downloads::forgetPrivate,
+            endReading = reading::privateBrowsingEnded,
+            endNightShade = NightShadeController.of(store)::privateBrowsingEnded,
+        )
     }
 
     fun reopenLastClosed() {
@@ -585,11 +592,7 @@ class Browser(
     private val frozenSwipeState = MutableStateFlow<List<String>?>(null)
     val frozenSwipe = frozenSwipeState.asStateFlow()
 
-    fun swipeLine(privately: Boolean): List<Tab> {
-        val snapshot = store.snapshot.value
-        val live = runCatching { store.tabs.deckOrder() }.getOrDefault(snapshot.open + snapshot.privates).filter { it.isPrivate == privately }
-        return SwipeLine.frozen(live, frozenSwipeState.value) { it.id }
-    }
+    fun swipeLine(privately: Boolean): List<Tab> = SwipeLine.frozen(visibleTabs(privately), frozenSwipeState.value) { it.id }
 
     fun warmTab(id: String) {
         if (engine.existing(id)?.state?.value?.isLive == true || !warming.add(id)) return
@@ -785,6 +788,7 @@ class Browser(
         val ids = (store.snapshot.value.open + store.snapshot.value.privates).map { it.id }
         store.apply(TabAction.ForgetAll)
         ids.forEach { forgetPage(it); pictures.forget(it) }
+        endPrivateSession()
         clearBrowsingData(null, history = true, cookies = true, cache = true)
         surfaceState.value = Surface.Start
         searchState.value = null
@@ -1075,6 +1079,25 @@ private fun isBidiControl(c: Char): Boolean =
     c == '\u061C' || c == '\u200E' || c == '\u200F' || c in '\u202A'..'\u202E' || c in '\u2066'..'\u2069'
 
 fun TabsSnapshot.selected(): Tab? = selectedId?.let { id -> open.firstOrNull { it.id == id } ?: privates.firstOrNull { it.id == id } }
+
+internal fun orderedTabsFor(deckOrder: List<Tab>, privately: Boolean): List<Tab> = deckOrder.filter { it.isPrivate == privately }
+
+internal object PrivateSessionRules {
+    fun endsAfterClosingTab(closedWasPrivate: Boolean, remainingPrivateCount: Int): Boolean =
+        closedWasPrivate && remainingPrivateCount == 0
+
+    fun clearAll(
+        endBlocking: () -> Unit,
+        forgetDownloads: () -> Unit,
+        endReading: () -> Unit,
+        endNightShade: () -> Unit,
+    ) {
+        endBlocking()
+        forgetDownloads()
+        endReading()
+        endNightShade()
+    }
+}
 
 fun Int.toHexColor(): String = String.format("#%06X", this and 0xFFFFFF)
 

@@ -15,9 +15,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -34,8 +35,25 @@ data class ZapState(
     val hiddenThisSession: Int = 0,
 )
 
-class ElementZapController(private val browser: Browser, private val scope: CoroutineScope) {
-    private val elements: HiddenElements by lazy { browser.store.core.hiddenElements() }
+internal fun activeZapPage(surface: Surface, shown: Page?): Page? = if (surface == Surface.Browsing) shown else null
+
+class ElementZapController internal constructor(
+    private val scope: CoroutineScope,
+    private val surfaces: StateFlow<Surface>,
+    private val shownPages: StateFlow<Page?>,
+    private val elementsProvider: () -> HiddenElements?,
+    private val notify: (String) -> Unit,
+    private val runScript: (Page, String, (String?) -> Unit) -> Unit = ::evaluateWebView,
+) {
+    constructor(browser: Browser, scope: CoroutineScope) : this(
+        scope = scope,
+        surfaces = browser.surface,
+        shownPages = browser.shownPage,
+        elementsProvider = { browser.store.core.hiddenElements() },
+        notify = browser::notice,
+    )
+
+    private val elements: HiddenElements? by lazy(elementsProvider)
     private val stateFlow = MutableStateFlow<ZapState?>(null)
     val state: StateFlow<ZapState?> = stateFlow.asStateFlow()
     private val countsFlow = MutableStateFlow<Map<String, Int>>(emptyMap())
@@ -47,28 +65,34 @@ class ElementZapController(private val browser: Browser, private val scope: Coro
     private var lastSerial = 0L
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    fun watch() {
-        scope.launch {
-            browser.shownPage
-                .flatMapLatest { shown -> shown?.state?.map { Triple(shown, it.url, it.loadCompletions) } ?: emptyFlow() }
-                .distinctUntilChanged()
-                .collect { (shown, url, _) ->
-                    val zapping = page
-                    if (zapping != null && (shown !== zapping || hostOf(url) != session?.host)) done()
-                    applyStored(shown)
-                    if (page === shown) {
-                        lastSerial = 0
-                        evaluate(shown, ZapScripts.picker) {}
-                    }
+    fun watch(): Job = scope.launch {
+        combine(surfaces, shownPages, ::activeZapPage)
+            .distinctUntilChanged()
+            .flatMapLatest { shown ->
+                if (shown == null) flowOf(null) else shown.state.map { Triple(shown, it.url, it.loadCompletions) }
+            }
+            .distinctUntilChanged()
+            .collect { active ->
+                if (active == null) {
+                    if (page != null) done()
+                    return@collect
                 }
-        }
+                val (shown, url, _) = active
+                val zapping = page
+                if (zapping != null && (shown !== zapping || hostOf(url) != session?.host)) done()
+                applyStored(shown)
+                if (page === shown) {
+                    lastSerial = 0
+                    evaluate(shown, ZapScripts.picker) {}
+                }
+            }
     }
 
     fun hostOf(url: String?): String? = url?.takeIf(BrowserUrl::isWeb)?.let(BrowserUrl::host)?.let(NightShadeController::siteOf)
 
     suspend fun refreshCount(host: String?): Int {
         val site = host?.let(NightShadeController::siteOf) ?: return 0
-        val count = runCatching { elements.list(site).size }.getOrDefault(0)
+        val count = runCatching { elements?.list(site)?.size ?: 0 }.getOrDefault(0)
         countsFlow.value = countsFlow.value + (site to count)
         return count
     }
@@ -99,9 +123,9 @@ class ElementZapController(private val browser: Browser, private val scope: Coro
         val target = page ?: return
         val selector = current.selector ?: return
         scope.launch {
-            val added = runCatching { elements.add(current.host, selector) }.isSuccess
+            val added = runCatching { elements?.add(current.host, selector) != null }.getOrDefault(false)
             if (!added) {
-                browser.notice("Couldn't hide this item")
+                notify("Couldn't hide this item")
                 return@launch
             }
             current.hid(selector)
@@ -116,7 +140,7 @@ class ElementZapController(private val browser: Browser, private val scope: Coro
         val target = page ?: return
         val selector = current.undo() ?: return
         scope.launch {
-            runCatching { elements.remove(current.host, selector) }
+            runCatching { elements?.remove(current.host, selector) }
             applyStored(target)
             publish(current, 0)
         }
@@ -134,7 +158,7 @@ class ElementZapController(private val browser: Browser, private val scope: Coro
     fun showHidden(host: String?, target: Page?) {
         val site = host?.let(NightShadeController::siteOf) ?: return
         scope.launch {
-            runCatching { elements.clearForHost(site) }
+            runCatching { elements?.clearForHost(site) }
             countsFlow.value = countsFlow.value + (site to 0)
             target?.let { applyStored(it) }
         }
@@ -142,7 +166,7 @@ class ElementZapController(private val browser: Browser, private val scope: Coro
 
     private suspend fun applyStored(target: Page) {
         val host = hostOf(target.state.value.url) ?: return
-        val selectors = runCatching { elements.list(host).map { it.selector } }.getOrDefault(emptyList()).filter(ZapSelector::isClean)
+        val selectors = runCatching { elements?.list(host)?.map { it.selector }.orEmpty() }.getOrDefault(emptyList()).filter(ZapSelector::isClean)
         countsFlow.value = countsFlow.value + (host to selectors.size)
         evaluate(target, ZapScripts.hide(selectors)) {}
     }
@@ -192,10 +216,7 @@ class ElementZapController(private val browser: Browser, private val scope: Coro
         )
     }
 
-    private fun evaluate(target: Page, script: String, then: (String?) -> Unit) {
-        val web = target.view.value as? WebView ?: return then(null)
-        web.evaluateJavascript(script) { then(it?.takeIf { value -> value != "null" }) }
-    }
+    private fun evaluate(target: Page, script: String, then: (String?) -> Unit) = runScript(target, script, then)
 
     private suspend fun evaluateNow(target: Page, script: String): String? = suspendCancellableCoroutine { continuation ->
         evaluate(target, script) { if (continuation.isActive) continuation.resume(it) }
@@ -204,6 +225,11 @@ class ElementZapController(private val browser: Browser, private val scope: Coro
     companion object {
         private const val POLL_MILLIS = 200L
         private val controllers = WeakHashMap<Browser, ElementZapController>()
+
+        private fun evaluateWebView(target: Page, script: String, then: (String?) -> Unit) {
+            val web = target.view.value as? WebView ?: return then(null)
+            web.evaluateJavascript(script) { then(it?.takeIf { value -> value != "null" }) }
+        }
 
         fun of(browser: Browser): ElementZapController = synchronized(controllers) {
             controllers.getOrPut(browser) {
