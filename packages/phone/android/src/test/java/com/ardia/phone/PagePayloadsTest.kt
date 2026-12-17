@@ -3,9 +3,13 @@ package com.ardia.phone
 import com.ardia.browser.PageRequest
 import com.ardia.browser.SitePermission
 import com.ardia.browser.VisitKind
+import com.ardia.design.EncodedFavicon
+import com.ardia.design.FaviconPixels
+import com.ardia.design.FaviconTone
 import expo.modules.kotlin.exception.CodedException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -77,5 +81,33 @@ class PagePayloadsTest {
         assertEquals(listOf("video/*"), capture["acceptTypes"])
         assertEquals(PagePayloads.Answer.Capture(photo = true), PagePayloads.answer("takePhoto", null, null, null, null))
         assertEquals(PagePayloads.Answer.Capture(photo = false), PagePayloads.answer("recordVideo", null, null, null, null))
+    }
+
+    @Test
+    fun pageFaviconEncodesOncePerBitmapAndDropsBlankOrFailedIcons() {
+        val sample = sun.misc.Unsafe::class.java.getDeclaredField("theUnsafe").run {
+            isAccessible = true
+            (get(null) as sun.misc.Unsafe).allocateInstance(android.graphics.Bitmap::class.java) as android.graphics.Bitmap
+        }
+        val blank = sun.misc.Unsafe::class.java.getDeclaredField("theUnsafe").run {
+            isAccessible = true
+            (get(null) as sun.misc.Unsafe).allocateInstance(android.graphics.Bitmap::class.java) as android.graphics.Bitmap
+        }
+        var calls = 0
+        val expected = EncodedFavicon(FaviconTone.DarkOnClear, FaviconPixels.PNG_DATA_PREFIX + "AAAA")
+        val first = PagePayloads.pageFavicon(sample, failed = false) {
+            calls++
+            expected
+        }
+        val second = PagePayloads.pageFavicon(sample, failed = false) {
+            calls++
+            expected
+        }
+        assertEquals(expected, first)
+        assertEquals(expected, second)
+        assertEquals(1, calls)
+        assertNull(PagePayloads.pageFavicon(sample, failed = true) { expected })
+        assertNull(PagePayloads.pageFavicon(null, failed = false) { expected })
+        assertNull(PagePayloads.pageFavicon(blank, failed = false) { EncodedFavicon(FaviconTone.Blank, FaviconPixels.PNG_DATA_PREFIX + "AAAA") })
     }
 }

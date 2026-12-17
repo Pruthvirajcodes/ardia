@@ -10,6 +10,8 @@ export const normalizeState = (state: NativeState, isPrivate: boolean): PageStat
   canGoBack: state.canGoBack,
   canGoForward: state.canGoForward,
   faviconUrl: state.faviconUrl ?? null,
+  ...(state.faviconImage !== undefined ? { faviconImage: state.faviconImage } : {}),
+  ...(state.faviconTone !== undefined ? { faviconTone: state.faviconTone } : {}),
   themeColor: state.themeColor ?? null,
   backgroundColor: state.backgroundColor ?? null,
   security: state.security ?? "none",
