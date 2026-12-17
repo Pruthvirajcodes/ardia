@@ -164,6 +164,63 @@ internal object PageStateBundles {
 }
 
 internal object ExternalLauncher {
+    private val RESOLVER_PACKAGES = setOf("android", "com.android.intentresolver", "com.google.android.intentresolver")
+    private val BIDI_CONTROLS = Regex("[\\u202A-\\u202E\\u2066-\\u2069\\u200E\\u200F\\u061C]")
+    private val CONTROL_OR_SPACE = Regex("[\\p{Cntrl}\\s]+")
+
+    internal data class ResolvedTarget(
+        val packageName: String?,
+        val activityName: String?,
+        val exported: Boolean,
+        val match: Int,
+        val applicationLabel: CharSequence?,
+        val activityLabel: CharSequence?,
+    )
+
+    internal fun confirmedAppName(target: ResolvedTarget?, ownPackage: String): String? {
+        if (target == null || !target.exported || target.match == 0) return null
+        val pkg = target.packageName?.takeIf { it.isNotEmpty() } ?: return null
+        if (pkg == ownPackage || pkg in RESOLVER_PACKAGES) return null
+        if (target.activityName?.substringAfterLast('.') == "ResolverActivity") return null
+        return cleanLabel(target.applicationLabel, pkg) ?: cleanLabel(target.activityLabel, pkg)
+    }
+
+    private fun cleanLabel(label: CharSequence?, packageName: String): String? {
+        val clean = label?.toString()
+            ?.replace(BIDI_CONTROLS, "")
+            ?.replace(CONTROL_OR_SPACE, " ")
+            ?.trim()
+            ?: return null
+        if (clean.isEmpty() || clean == packageName) return null
+        return clean
+    }
+
+    fun resolvedAppName(context: Context, url: String): String? {
+        val intent = intentFor(url) ?: return null
+        val pm = context.packageManager ?: return null
+        val resolved = runCatching { resolveActivity(pm, intent) }.getOrNull() ?: return null
+        val info = resolved.activityInfo ?: return null
+        val appLabel = info.applicationInfo?.let { runCatching { pm.getApplicationLabel(it) }.getOrNull() }
+        val activityLabel = runCatching { resolved.loadLabel(pm) }.getOrNull()
+        val target = ResolvedTarget(
+            packageName = info.packageName,
+            activityName = info.name,
+            exported = info.exported,
+            match = resolved.match,
+            applicationLabel = appLabel,
+            activityLabel = activityLabel,
+        )
+        return confirmedAppName(target, context.packageName)
+    }
+
+    private fun resolveActivity(pm: PackageManager, intent: Intent): ResolveInfo? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.resolveActivity(intent, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
+        }
+
     fun intentFor(url: String): Intent? {
         val intent = if (BrowserUrl.scheme(url) == "intent") {
             runCatching { Intent.parseUri(url, Intent.URI_INTENT_SCHEME) }.getOrNull() ?: return null

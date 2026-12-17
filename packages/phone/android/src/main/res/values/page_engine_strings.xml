@@ -2,6 +2,7 @@
 <resources>
     <string name="request_this_page_says">This Page Says</string>
     <string name="request_open_in_app">Open in “%1$s”?</string>
+    <string name="request_open_in_another_app">Open in another app?</string>
     <string name="request_proxy_sign_in">Proxy Sign In</string>
     <string name="request_sign_in_to">Sign In to “%1$s”</string>
     <string name="request_camera">“%1$s” Would Like to Access the Camera</string>

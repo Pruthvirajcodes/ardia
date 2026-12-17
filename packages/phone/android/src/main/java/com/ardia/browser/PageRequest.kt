@@ -58,7 +58,13 @@ class PageRequest internal constructor(val kind: Kind, val host: String, complet
     fun title(context: Context): String = when (val kind = kind) {
         is Kind.Alert, is Kind.Confirm, is Kind.Prompt ->
             if (host.isEmpty()) context.getString(R.string.request_this_page_says) else host
-        is Kind.OpenExternal -> context.getString(R.string.request_open_in_app, appName(context, kind.app))
+        is Kind.OpenExternal -> openExternalTitle(
+            app = kind.app,
+            resolvedAppName = if (kind.app == ExternalApp.Other) ExternalLauncher.resolvedAppName(context, kind.url) else null,
+            knownAppName = { appName(context, it) },
+            formatNamed = { context.getString(R.string.request_open_in_app, it) },
+            unknownTitle = { context.getString(R.string.request_open_in_another_app) },
+        )
         is Kind.HttpAuthentication ->
             if (kind.isProxy) context.getString(R.string.request_proxy_sign_in) else context.getString(R.string.request_sign_in_to, host)
         is Kind.Permission -> context.getString(
@@ -99,5 +105,17 @@ class PageRequest internal constructor(val kind: Kind, val host: String, complet
                 ExternalApp.Other -> R.string.app_other
             },
         )
+
+        internal fun openExternalTitle(
+            app: ExternalApp,
+            resolvedAppName: String?,
+            knownAppName: (ExternalApp) -> String,
+            formatNamed: (String) -> String,
+            unknownTitle: () -> String,
+        ): String = when {
+            app != ExternalApp.Other -> formatNamed(knownAppName(app))
+            !resolvedAppName.isNullOrBlank() -> formatNamed(resolvedAppName)
+            else -> unknownTitle()
+        }
     }
 }

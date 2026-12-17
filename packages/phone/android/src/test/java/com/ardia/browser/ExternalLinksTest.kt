@@ -98,4 +98,58 @@ class ExternalLinksTest {
         )
         assertEquals(emptyList<String>(), ExternalLauncher.nonBrowserPackages(listOf(""), browsers, "com.ardia.browser"))
     }
+
+    @Test
+    fun confirmedAppNameAcceptsConfirmedInstalledAppAndRejectsResolversAndSelf() {
+        val reader = ExternalLauncher.ResolvedTarget(
+            packageName = "com.example.reader",
+            activityName = "com.example.reader.OpenActivity",
+            exported = true,
+            match = 0x208000,
+            applicationLabel = "Readwise Reader",
+            activityLabel = "Open Link",
+        )
+        assertEquals("Readwise Reader", ExternalLauncher.confirmedAppName(reader, "com.ardia.browser.android"))
+
+        assertEquals(
+            "Open Link",
+            ExternalLauncher.confirmedAppName(reader.copy(applicationLabel = "com.example.reader"), "com.ardia.browser.android"),
+        )
+        assertEquals(
+            "Clean Name",
+            ExternalLauncher.confirmedAppName(reader.copy(applicationLabel = "  Clean\n\t\u202EName  "), "com.ardia.browser.android"),
+        )
+        assertNull(ExternalLauncher.confirmedAppName(null, "com.ardia.browser.android"))
+        assertNull(ExternalLauncher.confirmedAppName(reader.copy(exported = false), "com.ardia.browser.android"))
+        assertNull(ExternalLauncher.confirmedAppName(reader.copy(match = 0), "com.ardia.browser.android"))
+        assertNull(ExternalLauncher.confirmedAppName(reader.copy(packageName = "com.ardia.browser.android"), "com.ardia.browser.android"))
+        assertNull(ExternalLauncher.confirmedAppName(reader.copy(packageName = "android"), "com.ardia.browser.android"))
+        assertNull(ExternalLauncher.confirmedAppName(reader.copy(packageName = "com.android.intentresolver"), "com.ardia.browser.android"))
+        assertNull(ExternalLauncher.confirmedAppName(reader.copy(packageName = "com.google.android.intentresolver"), "com.ardia.browser.android"))
+        assertNull(ExternalLauncher.confirmedAppName(reader.copy(activityName = "com.oem.ResolverActivity"), "com.ardia.browser.android"))
+        assertNull(ExternalLauncher.confirmedAppName(reader.copy(applicationLabel = "com.example.reader", activityLabel = "com.example.reader"), "com.ardia.browser.android"))
+        assertNull(ExternalLauncher.confirmedAppName(reader.copy(applicationLabel = "   ", activityLabel = ""), "com.ardia.browser.android"))
+    }
+
+    @Test
+    fun openExternalTitleNamesKnownAndResolvedAppsWithoutQuotingUnknownFallback() {
+        val known = { app: ExternalApp ->
+            when (app) {
+                ExternalApp.Phone -> "Phone"
+                ExternalApp.Email -> "Email"
+                ExternalApp.Messages -> "Messages"
+                ExternalApp.Maps -> "Maps"
+                ExternalApp.Store -> "Play Store"
+                ExternalApp.Other -> "Another App"
+            }
+        }
+        val named = { name: String -> "Open in “$name”?" }
+        val unknown = { "Open in another app?" }
+
+        assertEquals("Open in “Phone”?", PageRequest.openExternalTitle(ExternalApp.Phone, null, known, named, unknown))
+        assertEquals("Open in “Play Store”?", PageRequest.openExternalTitle(ExternalApp.Store, "Ignored", known, named, unknown))
+        assertEquals("Open in “Readwise Reader”?", PageRequest.openExternalTitle(ExternalApp.Other, "Readwise Reader", known, named, unknown))
+        assertEquals("Open in another app?", PageRequest.openExternalTitle(ExternalApp.Other, null, known, named, unknown))
+        assertEquals("Open in another app?", PageRequest.openExternalTitle(ExternalApp.Other, "   ", known, named, unknown))
+    }
 }
