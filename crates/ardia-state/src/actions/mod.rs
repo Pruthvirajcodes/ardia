@@ -118,6 +118,14 @@ pub enum Reopened {
     Group(GroupId),
 }
 
+#[derive(Default)]
+struct SettleOptions {
+    moved: HashSet<TabId>,
+    restore: Option<WindowRestore>,
+    allow_shared_removal: bool,
+    removed_shared_keys: HashSet<(ProfileId, String)>,
+}
+
 pub struct Tx<'a> {
     pub(crate) s: &'a mut BrowserState,
     pub(crate) now: Millis,
@@ -125,6 +133,8 @@ pub struct Tx<'a> {
     pub(crate) out: Outcome,
     sidebar_moves: HashSet<TabId>,
     window_restore: Option<WindowRestore>,
+    allow_shared_removal: bool,
+    removed_shared_keys: HashSet<(ProfileId, String)>,
     batch_tail: Option<(TabId, usize)>,
     noted_tabs: HashSet<TabId>,
     noted_tabs_len: usize,
@@ -202,6 +212,8 @@ impl<'a> Tx<'a> {
             out: Outcome::default(),
             sidebar_moves: HashSet::new(),
             window_restore: None,
+            allow_shared_removal: false,
+            removed_shared_keys: HashSet::new(),
             batch_tail: None,
             noted_tabs: HashSet::new(),
             noted_tabs_len: 0,
@@ -382,6 +394,128 @@ impl<'a> Tx<'a> {
                 .entry(key.clone())
                 .or_insert_with(|| Arc::new(BookmarkTree::new(&key, now))),
         )
+    }
+
+    pub(super) fn note_shared_removal(&mut self, action: &Action) {
+        match action {
+            Action::CloseSyncedTabs { .. }
+            | Action::RestoreLayout { .. }
+            | Action::Rearrange { .. } => {
+                self.allow_shared_removal = true;
+            }
+            Action::DeleteGroup { group }
+            | Action::CloseGroup { group }
+            | Action::Ungroup { group }
+            | Action::MoveGroupToWindow { group, .. }
+            | Action::MoveGroupToProfile { group, .. } => {
+                self.note_removed_shared_group(group);
+            }
+            Action::UpdateGroup { group, patch } if patch.pinned == Some(false) => {
+                self.note_removed_shared_group(group);
+            }
+            Action::MoveGroup {
+                group,
+                pinned,
+                parent,
+                ..
+            } if !*pinned || parent.is_some() => {
+                self.note_removed_shared_group(group);
+            }
+            _ => {}
+        }
+    }
+
+    fn note_removed_shared_group(&mut self, group: &GroupId) {
+        if let Some(g) = self.s.groups.get(group)
+            && self.s.is_shared_group(g)
+        {
+            self.removed_shared_keys
+                .insert((g.profile_id.clone(), g.pin_key().to_owned()));
+        }
+    }
+
+    fn keep_emptied_shared_folders(
+        &mut self,
+        prev: &BrowserState,
+        allow_removal: bool,
+        removed_keys: &HashSet<(ProfileId, String)>,
+    ) {
+        if allow_removal || prev.shared_folders.is_empty() {
+            return;
+        }
+        let emptied: Vec<Arc<TabGroup>> = prev
+            .groups
+            .values()
+            .filter(|g| {
+                prev.is_shared_group(g)
+                    && !self.s.groups.contains_key(&g.id)
+                    && !removed_keys.contains(&(g.profile_id.clone(), g.pin_key().to_owned()))
+                    && self.s.profiles.contains_key(&g.profile_id)
+                    && self
+                        .s
+                        .windows
+                        .get(&g.window_id)
+                        .is_some_and(|w| w.kind == WindowKind::Main)
+                    && !self.s.groups.values().any(|now| {
+                        now.window_id == g.window_id
+                            && now.profile_id == g.profile_id
+                            && now.pinned
+                            && now.parent_id.is_none()
+                            && now.pin_key() == g.pin_key()
+                    })
+            })
+            .cloned()
+            .collect();
+        if emptied.is_empty() {
+            return;
+        }
+        let mut next_groups = (*self.s.groups).clone();
+        let mut windows = Vec::new();
+        for g in emptied {
+            let tab_id = self.ids.tab();
+            let mut tab = Tab::new(
+                tab_id.clone(),
+                g.window_id.clone(),
+                g.profile_id.clone(),
+                crate::shared_folders::EMPTY_FOLDER_URL,
+                self.now,
+            );
+            tab.zoom = self.s.settings.page_zoom();
+            tab.title = crate::shared_folders::EMPTY_FOLDER_TITLE.into();
+            tab.custom_title = Some(crate::shared_folders::EMPTY_FOLDER_TITLE.into());
+            tab.page = TabPage::ASLEEP;
+            Arc::make_mut(&mut self.s.tabs).insert(tab_id.clone(), Arc::new(tab));
+            self.note_tab(&tab_id, Topics::TABS, false);
+            let mut restored = (*g).clone();
+            restored.tab_ids = vec![tab_id.clone()];
+            restored.shown_tab_ids = None;
+            next_groups.insert(restored.id.clone(), Arc::new(restored));
+            let at = prev
+                .windows
+                .get(&g.window_id)
+                .and_then(|pw| {
+                    let first = pw.tab_ids.iter().position(|id| g.tab_ids.contains(id))?;
+                    let cur_w = self.s.windows.get(&g.window_id)?;
+                    pw.tab_ids[..first]
+                        .iter()
+                        .rev()
+                        .filter(|id| !g.tab_ids.contains(*id))
+                        .find_map(|id| cur_w.tab_ids.iter().position(|t| t == id))
+                        .map(|pos| pos + 1)
+                })
+                .unwrap_or(0);
+            if let Some(w) = self.window_mut(&g.window_id) {
+                let pos = at.min(w.tab_ids.len());
+                w.tab_ids.insert(pos, tab_id);
+            }
+            if !windows.contains(&g.window_id) {
+                windows.push(g.window_id.clone());
+            }
+        }
+        self.set_groups(next_groups);
+        for window in &windows {
+            self.reorder_window(window);
+        }
     }
 
     fn settle_groups(&mut self) {
@@ -1053,18 +1187,27 @@ impl BrowserState {
         let mut tx = Tx::new(&mut next, now, ids);
         let (window, blank) = tx.open_torn_off_window(&tabs, frame)?;
         let out = std::mem::take(&mut tx.out);
-        let (opened, out) = next.settled_with(self, now, ids, Some(out), &HashSet::new(), None);
+        let (opened, out) = next.settled_with(self, now, ids, Some(out), SettleOptions::default());
         let mut next = opened.clone();
         let mut tx = Tx::new(&mut next, now, ids);
         tx.out = out;
         tx.move_torn_off(&tabs, &window, &blank)?;
         let out = std::mem::take(&mut tx.out);
-        Ok(next.settled_with(&opened, now, ids, Some(out), &HashSet::new(), None))
+        Ok(next.settled_with(&opened, now, ids, Some(out), SettleOptions::default()))
     }
 
     pub fn settled_after(self, prev: &BrowserState, now: Millis, ids: &IdGen) -> BrowserState {
-        self.settled_with(prev, now, ids, None, &HashSet::new(), None)
-            .0
+        self.settled_with(
+            prev,
+            now,
+            ids,
+            None,
+            SettleOptions {
+                allow_shared_removal: true,
+                ..SettleOptions::default()
+            },
+        )
+        .0
     }
 
     fn settled_with(
@@ -1073,16 +1216,20 @@ impl BrowserState {
         now: Millis,
         ids: &IdGen,
         before: Option<Outcome>,
-        moved: &HashSet<TabId>,
-        restore: Option<WindowRestore>,
+        options: SettleOptions,
     ) -> (BrowserState, Outcome) {
         let mut tx = Tx::new(&mut self, now, ids);
         let tracked = before.is_some();
         tx.out = before.unwrap_or_default();
         tx.settle_groups();
+        tx.keep_emptied_shared_folders(
+            prev,
+            options.allow_shared_removal,
+            &options.removed_shared_keys,
+        );
         tx.settle_windows();
-        tx.window_restore = restore;
-        tx.settle_pins(prev, moved);
+        tx.window_restore = options.restore;
+        tx.settle_pins(prev, &options.moved);
         tx.pages_into_splits(prev);
         tx.mirror_tabs(prev);
         tx.unshare_tabs(prev);

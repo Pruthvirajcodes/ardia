@@ -87,6 +87,7 @@ pub struct BrowserState {
     pub persisted: Arc<Persisted>,
     pub deselected: Arc<crate::auto_clean_up::Deselected>,
     pub last_tab_keeps_window: bool,
+    pub shared_folders: Arc<HashSet<(ProfileId, String)>>,
     pub(crate) lookups: FastLookups,
 }
 
@@ -253,6 +254,7 @@ impl BrowserState {
             lookups: _,
             frozen_count: _,
             last_tab_keeps_window,
+            shared_folders: _,
         } = self;
         Arc::ptr_eq(profiles, &other.profiles)
             && Arc::ptr_eq(profile_order, &other.profile_order)
@@ -990,6 +992,19 @@ impl BrowserState {
                     .copied()
             })
             .or_else(|| order.first().copied())
+    }
+
+    pub fn is_shared_group(&self, group: &TabGroup) -> bool {
+        group.pinned
+            && group.parent_id.is_none()
+            && !self.shared_folders.is_empty()
+            && self
+                .windows
+                .get(&group.window_id)
+                .is_some_and(|w| w.kind == WindowKind::Main)
+            && self.shared_folders.iter().any(|(profile, key)| {
+                *profile == group.profile_id && key.as_str() == group.pin_key()
+            })
     }
 
     pub fn app_dark(&self, system_dark: bool) -> bool {

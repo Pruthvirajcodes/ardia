@@ -1,5 +1,5 @@
 use crate::actions::{Action, ActionError, ChangeSet, Outcome, Topics};
-use crate::ids::{IdGen, TabId, WindowId};
+use crate::ids::{IdGen, ProfileId, TabId, WindowId};
 use crate::model::Millis;
 use crate::persistence::DataDir;
 use crate::persistence::documents;
@@ -7,7 +7,7 @@ use crate::persistence::pin_guard::{PinBackupOutcome, PinBackupStats, PinGuard};
 use crate::persistence::session::{self, LoadOptions, LoadReport, SessionFiles};
 use crate::state::BrowserState;
 use parking_lot::{Condvar, Mutex, RwLock};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -130,9 +130,11 @@ pub struct DownloadHistoryWrites {
 }
 
 type CommitHook = Arc<dyn Fn(&BrowserState) + Send + Sync>;
+type SharedFolderKeys = Arc<HashSet<(ProfileId, String)>>;
 
 struct Shared {
     state: ardia_profile::strict::RwLock<Arc<BrowserState>>,
+    shared_folders: Mutex<Option<SharedFolderKeys>>,
     revision: AtomicU64,
     pin_revision: AtomicU64,
     ids: IdGen,
@@ -236,11 +238,16 @@ pub fn load_state(
             };
             (loaded, downloads, air_traffic, typed_redirects, bookmarks)
         });
+    let shared_folders: HashSet<(ProfileId, String)> = documents::load_shared_folders(dir)
+        .into_iter()
+        .map(|f| (ProfileId::new(f.profile_id.as_str()), f.group_key))
+        .collect();
     let mut state = loaded.value;
     state.downloads = Arc::new(downloads);
     state.air_traffic = Arc::new(air_traffic);
     state.typed_redirects = Arc::new(typed_redirects);
     state.bookmarks = Arc::new(bookmarks);
+    state.shared_folders = Arc::new(shared_folders);
     let mut files = loaded.files;
     files.downloads_aside = refused;
     (state, loaded.report, files)
@@ -255,6 +262,7 @@ impl BrowserStore {
     ) -> Arc<Shared> {
         Arc::new(Shared {
             state: ardia_profile::strict::RwLock::new(Arc::new(state)),
+            shared_folders: Mutex::new(None),
             revision: AtomicU64::new(0),
             pin_revision: AtomicU64::new(0),
             ids,
@@ -518,6 +526,18 @@ impl BrowserStore {
         Ok(())
     }
 
+    pub fn set_shared_folders(&self, folders: HashSet<(ProfileId, String)>) {
+        let folders = Arc::new(folders);
+        let mut state = self.shared.state.write();
+        *self.shared.shared_folders.lock() = Some(Arc::clone(&folders));
+        if *state.shared_folders == *folders {
+            return;
+        }
+        let mut next = (**state).clone();
+        next.shared_folders = folders;
+        *state = Arc::new(next);
+    }
+
     pub fn replace(&self, state: BrowserState) {
         let stamp = self.stamp_now();
         {
@@ -629,6 +649,9 @@ impl BrowserStore {
         mut state: BrowserState,
         stamp: UpdateStamp,
     ) {
+        if let Some(known) = self.shared.shared_folders.lock().clone() {
+            state.shared_folders = known;
+        }
         let cast_windows: std::collections::HashSet<_> = current
             .windows
             .iter()
