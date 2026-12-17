@@ -46,6 +46,7 @@ mod profile_ops;
 mod rearrange;
 mod reduce;
 mod reopen;
+mod shared_folders;
 mod shared_ungroup;
 mod split_ops;
 mod split_origins;
@@ -68,6 +69,7 @@ pub use pin_homes::{
     away_from_home, keeps_last_page, left_home, left_pinned_page, reopens_at_pinned_url,
     same_address,
 };
+use shared_folders::SettleOptions;
 use top_app_mirror::WindowRestore;
 pub(crate) use window_ops::{HistoryPageLookup, parked_tab_snapshot_with};
 
@@ -116,14 +118,6 @@ pub enum Reopened {
     Tab(TabId),
     Window(WindowId),
     Group(GroupId),
-}
-
-#[derive(Default)]
-struct SettleOptions {
-    moved: HashSet<TabId>,
-    restore: Option<WindowRestore>,
-    allow_shared_removal: bool,
-    removed_shared_keys: HashSet<(ProfileId, String)>,
 }
 
 pub struct Tx<'a> {
@@ -394,128 +388,6 @@ impl<'a> Tx<'a> {
                 .entry(key.clone())
                 .or_insert_with(|| Arc::new(BookmarkTree::new(&key, now))),
         )
-    }
-
-    pub(super) fn note_shared_removal(&mut self, action: &Action) {
-        match action {
-            Action::CloseSyncedTabs { .. }
-            | Action::RestoreLayout { .. }
-            | Action::Rearrange { .. } => {
-                self.allow_shared_removal = true;
-            }
-            Action::DeleteGroup { group }
-            | Action::CloseGroup { group }
-            | Action::Ungroup { group }
-            | Action::MoveGroupToWindow { group, .. }
-            | Action::MoveGroupToProfile { group, .. } => {
-                self.note_removed_shared_group(group);
-            }
-            Action::UpdateGroup { group, patch } if patch.pinned == Some(false) => {
-                self.note_removed_shared_group(group);
-            }
-            Action::MoveGroup {
-                group,
-                pinned,
-                parent,
-                ..
-            } if !*pinned || parent.is_some() => {
-                self.note_removed_shared_group(group);
-            }
-            _ => {}
-        }
-    }
-
-    fn note_removed_shared_group(&mut self, group: &GroupId) {
-        if let Some(g) = self.s.groups.get(group)
-            && self.s.is_shared_group(g)
-        {
-            self.removed_shared_keys
-                .insert((g.profile_id.clone(), g.pin_key().to_owned()));
-        }
-    }
-
-    fn keep_emptied_shared_folders(
-        &mut self,
-        prev: &BrowserState,
-        allow_removal: bool,
-        removed_keys: &HashSet<(ProfileId, String)>,
-    ) {
-        if allow_removal || prev.shared_folders.is_empty() {
-            return;
-        }
-        let emptied: Vec<Arc<TabGroup>> = prev
-            .groups
-            .values()
-            .filter(|g| {
-                prev.is_shared_group(g)
-                    && !self.s.groups.contains_key(&g.id)
-                    && !removed_keys.contains(&(g.profile_id.clone(), g.pin_key().to_owned()))
-                    && self.s.profiles.contains_key(&g.profile_id)
-                    && self
-                        .s
-                        .windows
-                        .get(&g.window_id)
-                        .is_some_and(|w| w.kind == WindowKind::Main)
-                    && !self.s.groups.values().any(|now| {
-                        now.window_id == g.window_id
-                            && now.profile_id == g.profile_id
-                            && now.pinned
-                            && now.parent_id.is_none()
-                            && now.pin_key() == g.pin_key()
-                    })
-            })
-            .cloned()
-            .collect();
-        if emptied.is_empty() {
-            return;
-        }
-        let mut next_groups = (*self.s.groups).clone();
-        let mut windows = Vec::new();
-        for g in emptied {
-            let tab_id = self.ids.tab();
-            let mut tab = Tab::new(
-                tab_id.clone(),
-                g.window_id.clone(),
-                g.profile_id.clone(),
-                crate::shared_folders::EMPTY_FOLDER_URL,
-                self.now,
-            );
-            tab.zoom = self.s.settings.page_zoom();
-            tab.title = crate::shared_folders::EMPTY_FOLDER_TITLE.into();
-            tab.custom_title = Some(crate::shared_folders::EMPTY_FOLDER_TITLE.into());
-            tab.page = TabPage::ASLEEP;
-            Arc::make_mut(&mut self.s.tabs).insert(tab_id.clone(), Arc::new(tab));
-            self.note_tab(&tab_id, Topics::TABS, false);
-            let mut restored = (*g).clone();
-            restored.tab_ids = vec![tab_id.clone()];
-            restored.shown_tab_ids = None;
-            next_groups.insert(restored.id.clone(), Arc::new(restored));
-            let at = prev
-                .windows
-                .get(&g.window_id)
-                .and_then(|pw| {
-                    let first = pw.tab_ids.iter().position(|id| g.tab_ids.contains(id))?;
-                    let cur_w = self.s.windows.get(&g.window_id)?;
-                    pw.tab_ids[..first]
-                        .iter()
-                        .rev()
-                        .filter(|id| !g.tab_ids.contains(*id))
-                        .find_map(|id| cur_w.tab_ids.iter().position(|t| t == id))
-                        .map(|pos| pos + 1)
-                })
-                .unwrap_or(0);
-            if let Some(w) = self.window_mut(&g.window_id) {
-                let pos = at.min(w.tab_ids.len());
-                w.tab_ids.insert(pos, tab_id);
-            }
-            if !windows.contains(&g.window_id) {
-                windows.push(g.window_id.clone());
-            }
-        }
-        self.set_groups(next_groups);
-        for window in &windows {
-            self.reorder_window(window);
-        }
     }
 
     fn settle_groups(&mut self) {

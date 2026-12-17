@@ -994,19 +994,6 @@ impl BrowserState {
             .or_else(|| order.first().copied())
     }
 
-    pub fn is_shared_group(&self, group: &TabGroup) -> bool {
-        group.pinned
-            && group.parent_id.is_none()
-            && !self.shared_folders.is_empty()
-            && self
-                .windows
-                .get(&group.window_id)
-                .is_some_and(|w| w.kind == WindowKind::Main)
-            && self.shared_folders.iter().any(|(profile, key)| {
-                *profile == group.profile_id && key.as_str() == group.pin_key()
-            })
-    }
-
     pub fn app_dark(&self, system_dark: bool) -> bool {
         match self.settings.appearance {
             Appearance::Auto => system_dark,

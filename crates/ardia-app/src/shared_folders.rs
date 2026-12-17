@@ -2522,7 +2522,7 @@ mod round_tests {
         let link = store.snapshot().groups[&group].tab_ids[0].clone();
         let sub = store
             .dispatch(Action::CreateGroup {
-                tabs: vec![link.clone()],
+                tabs: vec![link],
                 name: "Sub".into(),
             })
             .unwrap()
@@ -2602,7 +2602,7 @@ mod round_tests {
         store
             .dispatch(Action::DropIntoSplit {
                 tab: fresh.clone(),
-                anchor: home.clone(),
+                anchor: home,
                 side: ardia_state::splits::SplitSide::Right,
             })
             .unwrap();

@@ -1,5 +1,5 @@
 use crate::actions::{Action, ActionError, ChangeSet, Outcome, Topics};
-use crate::ids::{IdGen, ProfileId, TabId, WindowId};
+use crate::ids::{IdGen, TabId, WindowId};
 use crate::model::Millis;
 use crate::persistence::DataDir;
 use crate::persistence::documents;
@@ -7,7 +7,7 @@ use crate::persistence::pin_guard::{PinBackupOutcome, PinBackupStats, PinGuard};
 use crate::persistence::session::{self, LoadOptions, LoadReport, SessionFiles};
 use crate::state::BrowserState;
 use parking_lot::{Condvar, Mutex, RwLock};
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -79,32 +79,6 @@ struct Dirty {
     typed_redirects: bool,
 }
 
-impl Dirty {
-    fn of(changes: &ChangeSet) -> Dirty {
-        Dirty {
-            session: changes.persists_session(),
-            downloads: changes.topics.intersects(Topics::DOWNLOADS),
-            bookmarks: changes.topics.intersects(Topics::BOOKMARKS),
-            air_traffic: changes.topics.intersects(Topics::AIR_TRAFFIC),
-            typed_redirects: changes.topics.intersects(Topics::TYPED_REDIRECTS),
-        }
-    }
-
-    fn any(self) -> bool {
-        self.session || self.downloads || self.bookmarks || self.air_traffic || self.typed_redirects
-    }
-
-    fn union(self, other: Dirty) -> Dirty {
-        Dirty {
-            session: self.session || other.session,
-            downloads: self.downloads || other.downloads,
-            bookmarks: self.bookmarks || other.bookmarks,
-            air_traffic: self.air_traffic || other.air_traffic,
-            typed_redirects: self.typed_redirects || other.typed_redirects,
-        }
-    }
-}
-
 #[derive(Default)]
 struct SaveQueue {
     dirty: Dirty,
@@ -130,11 +104,10 @@ pub struct DownloadHistoryWrites {
 }
 
 type CommitHook = Arc<dyn Fn(&BrowserState) + Send + Sync>;
-type SharedFolderKeys = Arc<HashSet<(ProfileId, String)>>;
 
 struct Shared {
     state: ardia_profile::strict::RwLock<Arc<BrowserState>>,
-    shared_folders: Mutex<Option<SharedFolderKeys>>,
+    shared_folders: Mutex<Option<shared_folders::SharedFolderKeys>>,
     revision: AtomicU64,
     pin_revision: AtomicU64,
     ids: IdGen,
@@ -238,16 +211,12 @@ pub fn load_state(
             };
             (loaded, downloads, air_traffic, typed_redirects, bookmarks)
         });
-    let shared_folders: HashSet<(ProfileId, String)> = documents::load_shared_folders(dir)
-        .into_iter()
-        .map(|f| (ProfileId::new(f.profile_id.as_str()), f.group_key))
-        .collect();
     let mut state = loaded.value;
     state.downloads = Arc::new(downloads);
     state.air_traffic = Arc::new(air_traffic);
     state.typed_redirects = Arc::new(typed_redirects);
     state.bookmarks = Arc::new(bookmarks);
-    state.shared_folders = Arc::new(shared_folders);
+    state.shared_folders = shared_folders::load_shared_folder_keys(dir);
     let mut files = loaded.files;
     files.downloads_aside = refused;
     (state, loaded.report, files)
@@ -526,18 +495,6 @@ impl BrowserStore {
         Ok(())
     }
 
-    pub fn set_shared_folders(&self, folders: HashSet<(ProfileId, String)>) {
-        let folders = Arc::new(folders);
-        let mut state = self.shared.state.write();
-        *self.shared.shared_folders.lock() = Some(Arc::clone(&folders));
-        if *state.shared_folders == *folders {
-            return;
-        }
-        let mut next = (**state).clone();
-        next.shared_folders = folders;
-        *state = Arc::new(next);
-    }
-
     pub fn replace(&self, state: BrowserState) {
         let stamp = self.stamp_now();
         {
@@ -649,9 +606,7 @@ impl BrowserStore {
         mut state: BrowserState,
         stamp: UpdateStamp,
     ) {
-        if let Some(known) = self.shared.shared_folders.lock().clone() {
-            state.shared_folders = known;
-        }
+        self.apply_shared_folders(&mut state);
         let cast_windows: std::collections::HashSet<_> = current
             .windows
             .iter()
@@ -957,6 +912,7 @@ struct SaveOutcome {
 }
 
 mod save;
+mod shared_folders;
 use save::save_dirty;
 
 fn persist_loop(shared: &Shared, files: SessionFiles, pin_guard: PinGuard) {
