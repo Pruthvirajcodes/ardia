@@ -260,6 +260,25 @@ test("withoutSecrets preserves Error stack when an Error is copied alongside a g
   assert.equal(stackDesc?.value, expectedStack);
 });
 
+test("withoutSecrets invokes a stateful Error name getter only once", () => {
+  const error = new Error("boom");
+  let nameReads = 0;
+  Object.defineProperty(error, "name", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      nameReads++;
+      if (nameReads > 1) throw new Error("read twice");
+      return "First";
+    },
+  });
+  const out = inMode("throw", () => withoutSecrets(error, "log"));
+  assert.equal(nameReads, 1);
+  assert.notEqual(out, error);
+  assert.equal(out.name, "First");
+  assert.equal(out.message, "boom");
+});
+
 test("two secrets are the same when their kind and text are", () => {
   assert.ok(sameSecret(asSecret("oauthToken", CANARY), asSecret("oauthToken", CANARY)));
   assert.ok(!sameSecret(asSecret("oauthToken", CANARY), asSecret("apiToken", CANARY)));
