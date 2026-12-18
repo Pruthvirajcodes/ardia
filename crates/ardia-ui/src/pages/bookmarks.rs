@@ -1436,10 +1436,9 @@ fn bookmark_row(
                 .child(row.detail.clone()),
         )
         .child(row_actions::more_button(
-            row.index,
+            SharedString::from(more_id.as_str().to_owned()),
             group,
             row.selected,
-            ctx.host.clone(),
             p,
             move |at, window, cx| {
                 more.open_row_menu(&more_id, selected, &more_list, at, window, cx);
