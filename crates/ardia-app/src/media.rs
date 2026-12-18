@@ -1,10 +1,12 @@
 mod autoplay;
-mod full_screen_hold;
+pub(crate) mod full_screen_hold;
 mod pip;
 
 pub use autoplay::autoplay_blocked;
 #[cfg(test)]
 pub(crate) use full_screen_hold::AUTO_PIP_FULL_SCREEN_ENTRY;
+#[allow(unused_imports)]
+pub(crate) use full_screen_hold::AUTO_PIP_FULL_SCREEN_TAIL;
 pub use full_screen_hold::FullScreenPipHold;
 
 use std::collections::{HashMap, HashSet};
@@ -65,8 +67,6 @@ pub struct MediaState {
 pub const AUTOPLAY_BLOCKED_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 pub const FULL_SCREEN_REFUSED_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
-#[cfg(target_os = "macos")]
-use full_screen_hold::AUTO_PIP_FULL_SCREEN_TAIL;
 pub fn full_screen_refusal_fields(data: Option<&Value>) -> &'static [&'static str] {
     match data
         .and_then(|data| data.as_object())
