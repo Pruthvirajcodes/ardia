@@ -3089,11 +3089,14 @@ function needsScrub(value         , seen                 )          {
   return false;
 }
 
-function hasAccessor(value        , key             )          {
+function hasUnsafeErrorField(value        , key             )          {
   let current                = value;
   while (current && current !== Error.prototype && current !== Object.prototype) {
     const desc = Object.getOwnPropertyDescriptor(current, key);
-    if (desc) return !("value" in desc);
+    if (desc) {
+      if (!("value" in desc)) return true;
+      return desc.value !== undefined && typeof desc.value !== "string";
+    }
     current = Object.getPrototypeOf(current);
   }
   return false;
@@ -3143,8 +3146,8 @@ function scrub(value         , where              , copies                      
       value instanceof Error &&
       key === "stack" &&
       Boolean(field.get) &&
-      !hasAccessor(value, "name") &&
-      !hasAccessor(value, "message");
+      !hasUnsafeErrorField(value, "name") &&
+      !hasUnsafeErrorField(value, "message");
     if (!data && !field.enumerable && !errorStack) {
       Object.defineProperty(out, key, field);
       continue;

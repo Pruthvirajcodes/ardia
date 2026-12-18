@@ -279,6 +279,26 @@ test("withoutSecrets invokes a stateful Error name getter only once", () => {
   assert.equal(out.message, "boom");
 });
 
+test("withoutSecrets does not coerce an object-valued Error name twice via stack", () => {
+  const error = new Error("boom");
+  let toStringCalls = 0;
+  Object.defineProperty(error, "name", {
+    enumerable: true,
+    configurable: true,
+    writable: true,
+    value: {
+      get toString() {
+        toStringCalls++;
+        if (toStringCalls > 1) throw new Error("coerced twice");
+        return () => "Custom";
+      },
+    },
+  });
+  const out = inMode("throw", () => withoutSecrets(error, "log"));
+  assert.equal(toStringCalls, 1);
+  assert.notEqual(out, error);
+});
+
 test("two secrets are the same when their kind and text are", () => {
   assert.ok(sameSecret(asSecret("oauthToken", CANARY), asSecret("oauthToken", CANARY)));
   assert.ok(!sameSecret(asSecret("oauthToken", CANARY), asSecret("apiToken", CANARY)));

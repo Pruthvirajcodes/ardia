@@ -149,11 +149,14 @@ function needsScrub(value: unknown, seen: WeakSet<object>): boolean {
   return false;
 }
 
-function hasAccessor(value: object, key: PropertyKey): boolean {
+function hasUnsafeErrorField(value: object, key: PropertyKey): boolean {
   let current: object | null = value;
   while (current && current !== Error.prototype && current !== Object.prototype) {
     const desc = Object.getOwnPropertyDescriptor(current, key);
-    if (desc) return !("value" in desc);
+    if (desc) {
+      if (!("value" in desc)) return true;
+      return desc.value !== undefined && typeof desc.value !== "string";
+    }
     current = Object.getPrototypeOf(current);
   }
   return false;
@@ -203,8 +206,8 @@ function scrub(value: unknown, where: SecretEscape, copies: WeakMap<object, unkn
       value instanceof Error &&
       key === "stack" &&
       Boolean(field.get) &&
-      !hasAccessor(value, "name") &&
-      !hasAccessor(value, "message");
+      !hasUnsafeErrorField(value, "name") &&
+      !hasUnsafeErrorField(value, "message");
     if (!data && !field.enumerable && !errorStack) {
       Object.defineProperty(out, key, field);
       continue;
