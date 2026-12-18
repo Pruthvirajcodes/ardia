@@ -262,7 +262,7 @@ run() {
     AC_LOCKED_HELD="$held_list" AC_LOCKED_AS="$as" AC_LOCKED_STARTED="" AC_LOCKED_RAN="" AC_LOCKED_QUIET_BUSY="" "$@" &
   else
     AC_LOCKED_HELD="$held_list" AC_LOCKED_AS="$as" AC_LOCKED_STARTED="" AC_LOCKED_RAN="" AC_LOCKED_QUIET_BUSY="" \
-      perl -e 'use Errno qw(ENOENT); my $f = shift; $SIG{INT} = "DEFAULT" if substr($f, 0, 1) eq "D"; $SIG{QUIT} = "DEFAULT" if substr($f, 1, 1) eq "D"; exec { $ARGV[0] } @ARGV; print STDERR "locked: cannot run $ARGV[0]: $!\n"; exit($!{ENOENT} ? 127 : 126);' \
+      perl -e 'use Errno qw(ENOENT); my $f = shift; $SIG{INT} = "DEFAULT" if substr($f, 0, 1) eq "D"; $SIG{QUIT} = "DEFAULT" if substr($f, 1, 1) eq "D"; exec { $ARGV[0] } @ARGV; my $err = $!; my $code = $!{ENOENT} ? 127 : 126; print STDERR "locked: cannot run $ARGV[0]: $err\n"; exit($code);' \
       -- "$sig_flags" "$@" &
   fi
   child=$!

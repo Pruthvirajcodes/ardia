@@ -571,7 +571,7 @@ test("commands run under locked keep the caller's SIGINT disposition and receive
   await until(() => existsSync(holderFile) && /^keeper \d+ \d+ \d+/m.test(readFileSync(holderFile, "utf8")), 10_000, "locked to record its inner keeper pid");
   const innerPid = Number(readFileSync(holderFile, "utf8").match(/^keeper \d+ (\d+) \d+/m)[1]);
   process.kill(innerPid, "SIGINT");
-  await until(() => existsSync(caught), 5_000, "the bash command under locked to receive forwarded SIGINT");
+  await until(() => existsSync(caught) && readFileSync(caught, "utf8").trim() === "caught", 5_000, "the bash command under locked to receive forwarded SIGINT");
   assert.equal(readFileSync(caught, "utf8").trim(), "caught");
   assert.equal(await exited, 130);
 });
