@@ -16,7 +16,6 @@ struct WindowPipHold {
 pub struct FullScreenPipHold {
     full_screen_tabs: HashMap<WindowId, TabId>,
     holds: HashMap<WindowId, WindowPipHold>,
-    global_hold_until: Option<Instant>,
     recheck_at: Option<Instant>,
 }
 
@@ -33,12 +32,21 @@ impl FullScreenPipHold {
     }
 
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) fn hold_for(&mut self, now: Instant, duration: Duration) {
+    pub(crate) fn hold_for(
+        &mut self,
+        window: WindowId,
+        tab: TabId,
+        now: Instant,
+        duration: Duration,
+    ) {
         let until = now + duration;
-        self.global_hold_until = Some(
-            self.global_hold_until
-                .map_or(until, |existing| existing.max(until)),
-        );
+        self.holds
+            .entry(window)
+            .and_modify(|hold| {
+                hold.tab = tab.clone();
+                hold.until = hold.until.max(until);
+            })
+            .or_insert(WindowPipHold { tab, until });
         self.recheck_at = None;
     }
 
@@ -94,9 +102,6 @@ impl FullScreenPipHold {
                 && (self.full_screen_tabs.get(window) == Some(&hold.tab)
                     || still_shown(window, &hold.tab))
         });
-        if self.global_hold_until.is_some_and(|until| until <= now) {
-            self.global_hold_until = None;
-        }
         if hold_updated {
             self.recheck_at = None;
         }
@@ -125,7 +130,6 @@ impl FullScreenPipHold {
         self.holds
             .values()
             .map(|hold| hold.until)
-            .chain(self.global_hold_until)
             .filter_map(|until| {
                 let rest = until
                     .checked_duration_since(now)
@@ -225,7 +229,12 @@ mod tests {
         hold.note(Vec::new(), always_shown, left);
         let back = left + AUTO_PIP_FULL_SCREEN_TAIL * 2;
         assert!(!hold.note(Vec::new(), always_shown, back).held);
-        hold.hold_for(back, AUTO_PIP_FULL_SCREEN_TAIL);
+        hold.hold_for(
+            WindowId::new("video"),
+            TabId::new("tv"),
+            back,
+            AUTO_PIP_FULL_SCREEN_TAIL,
+        );
         let exiting = hold.note(Vec::new(), always_shown, back);
         assert!(exiting.held && !exiting.began);
         assert_eq!(exiting.recheck_after, Some(AUTO_PIP_FULL_SCREEN_TAIL));
@@ -233,9 +242,25 @@ mod tests {
             hold.note(Vec::new(), always_shown, back).recheck_after,
             None
         );
+        let switched_mid_exit = hold.note(
+            Vec::new(),
+            |window, tab| !(window.as_str() == "video" && tab.as_str() == "tv"),
+            back + Duration::from_millis(500),
+        );
+        assert!(!switched_mid_exit.held);
+        assert_eq!(switched_mid_exit.recheck_after, None);
+
+        let second = back + AUTO_PIP_FULL_SCREEN_TAIL * 2;
+        hold.hold_for(
+            WindowId::new("video"),
+            TabId::new("tv"),
+            second,
+            AUTO_PIP_FULL_SCREEN_TAIL,
+        );
+        assert!(hold.note(Vec::new(), always_shown, second).held);
         assert!(
             !hold
-                .note(Vec::new(), always_shown, back + AUTO_PIP_FULL_SCREEN_TAIL)
+                .note(Vec::new(), always_shown, second + AUTO_PIP_FULL_SCREEN_TAIL)
                 .held
         );
     }
