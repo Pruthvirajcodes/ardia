@@ -3095,7 +3095,7 @@ function hasUnsafeErrorField(value        , key             )          {
     const desc = Object.getOwnPropertyDescriptor(current, key);
     if (desc) {
       if (!("value" in desc)) return true;
-      return desc.value !== undefined && typeof desc.value !== "string";
+      return (typeof desc.value === "object" && desc.value !== null) || typeof desc.value === "function" || typeof desc.value === "symbol";
     }
     current = Object.getPrototypeOf(current);
   }
