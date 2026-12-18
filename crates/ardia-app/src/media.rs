@@ -90,7 +90,7 @@ pub struct MediaState {
 pub const AUTOPLAY_BLOCKED_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 pub const FULL_SCREEN_REFUSED_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
-pub(super) use full_screen_hold::AUTO_PIP_FULL_SCREEN_TAIL;
+use full_screen_hold::AUTO_PIP_FULL_SCREEN_TAIL;
 pub fn full_screen_refusal_fields(data: Option<&Value>) -> &'static [&'static str] {
     match data
         .and_then(|data| data.as_object())
