@@ -32,6 +32,7 @@ impl FullScreenPipHold {
         self.recheck_at = None;
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn hold_for(&mut self, now: Instant, duration: Duration) {
         let until = now + duration;
         self.global_hold_until = Some(
