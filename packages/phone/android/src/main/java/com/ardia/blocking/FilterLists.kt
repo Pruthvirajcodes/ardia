@@ -8,6 +8,7 @@ import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -103,9 +104,16 @@ internal data class FilterBuildRecord(
     val lists: Map<String, FilterListRecord> = emptyMap(),
     val builtAt: Long? = null,
     val signature: String? = null,
+    val buildFailures: Int = 0,
+    val lastBuildFailureAt: Long? = null,
+    val failedMyFiltersHash: String? = null,
 )
 
-class CompiledFilters internal constructor(val sources: List<EngineSource>, val revision: Long)
+class CompiledFilters internal constructor(
+    val sources: List<EngineSource>,
+    val revision: Long,
+    internal val ownerHash: String? = null,
+)
 
 class FilterLists(
     val directory: File,
@@ -124,6 +132,7 @@ class FilterLists(
     private var custom: MutableList<CustomFilterList>
     private var myFilters: String
     private var myFiltersResult = MyFiltersResult(0, 0)
+    @Volatile
     private var record: FilterBuildRecord
     private val states = HashMap<String, FilterListState>()
     private var isUpdating = false
@@ -166,6 +175,7 @@ class FilterLists(
         myFilters = store.string(KEY_MINE).orEmpty()
         record = runCatching { blockingJson.decodeFromString(FilterBuildRecord.serializer(), recordFile.readText()) }.getOrNull() ?: FilterBuildRecord()
         lastUpdated = record.lists.values.mapNotNull { it.downloadedAt }.maxOrNull()
+        if (retriesExhausted(clock())) buildError = ENGINE_BUILD_ERROR
         publish()
     }
 
@@ -180,6 +190,7 @@ class FilterLists(
     fun setEnabled(id: String, enabled: Boolean): Job = scope.launch(serial) {
         val changed = if (enabled) selection.add(id) else selection.remove(id)
         if (!changed) return@launch
+        clearBuildFailures()
         store.setStrings(KEY_SELECTION, selection.sorted())
         publish()
         if (enabled && record.lists[id]?.downloadedAt == null) download(listOf(id), allowExpensive = true, force = false)
@@ -187,11 +198,13 @@ class FilterLists(
     }
 
     suspend fun updateNow() = withContext(serial) {
+        clearBuildFailures()
         download(enabledIds(), allowExpensive = true, force = true)
         rebuildOnSerial()
     }
 
     suspend fun updateIfNeeded(now: Long = clock()) = withContext(serial) {
+        if (retriesExhausted(now)) return@withContext
         val due = ArrayList<String>()
         val urgent = ArrayList<String>()
         for (id in enabledIds()) {
@@ -206,7 +219,8 @@ class FilterLists(
         }
         val changedUrgent = download(urgent, allowExpensive = true, force = false)
         val changedDue = download(due, allowExpensive = false, force = false)
-        if (changedUrgent || changedDue || (loaded.isEmpty() && enabledIds().isNotEmpty())) rebuildOnSerial()
+        val hasCachedFiles = enabledIds().any { sourceFile(it).isFile }
+        if (changedUrgent || changedDue || (loaded.isEmpty() && hasCachedFiles)) rebuildOnSerial()
     }
 
     suspend fun addList(url: String): String? = try {
@@ -233,6 +247,8 @@ class FilterLists(
         }
         val fetched = try {
             fetch(address, null, allowExpensive = true) ?: throw FilterListException(FilterListError.NotAFilterList)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (error: FilterListException) {
             throw error
         } catch (error: Exception) {
@@ -241,6 +257,8 @@ class FilterLists(
         val parsed = withContext(workDispatcher) {
             try {
                 FilterParser.parse(fetched.text, id, budget.maxRulesPerList, budget.maxCharsPerList)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: FilterListTooLargeException) {
                 null
             } catch (error: OutOfMemoryError) {
@@ -249,6 +267,7 @@ class FilterLists(
         } ?: throw FilterListException(FilterListError.TooLarge)
         if (parsed.convertedLines == 0) throw FilterListException(FilterListError.NotAFilterList)
         val title = title(fetched.text) ?: host
+        clearBuildFailures()
         runCatching { writeText(sourceFile(id), fetched.text) }
         record = record.copy(
             lists = record.lists + (
@@ -267,6 +286,7 @@ class FilterLists(
 
     fun removeList(id: String): Job = scope.launch(serial) {
         if (custom.none { it.id == id }) return@launch
+        clearBuildFailures()
         custom.removeAll { it.id == id }
         selection.remove(id)
         record = record.copy(lists = record.lists - id)
@@ -281,6 +301,7 @@ class FilterLists(
     }
 
     suspend fun applyMyFilters(text: String): MyFiltersResult = withContext(serial) {
+        clearBuildFailures()
         myFilters = text
         store.setString(KEY_MINE, text)
         val parsed = withContext(workDispatcher) { parseMine(text) }
@@ -291,6 +312,7 @@ class FilterLists(
     }
 
     suspend fun resetToDefaults() = withContext(serial) {
+        clearBuildFailures()
         selection = catalog.defaultSelection(languages, isMobile).toMutableSet()
         for (list in custom) {
             sourceFile(list.id).delete()
@@ -308,7 +330,12 @@ class FilterLists(
     suspend fun loadCompiled() = withContext(serial) {
         if (isDemo) return@withContext
         val ids = enabledIds().filter { sourceFile(it).isFile }
-        val mine = myFilters
+        val mine = activeMyFilters()
+        if (ids.isEmpty() && mine.isBlank() && record.buildFailures > 0) {
+            if (retriesExhausted(clock())) buildError = ENGINE_BUILD_ERROR
+            publish()
+            return@withContext
+        }
         val previous = HashMap(loaded)
         val started = System.nanoTime()
         val output = withContext(workDispatcher) { compile(ids, mine, previous) }
@@ -316,9 +343,85 @@ class FilterLists(
         replaceLoaded(ids, output)
         myFiltersResult = output.mine?.let { MyFiltersResult(it.convertedLines, it.skippedLines) } ?: MyFiltersResult(0, 0, output.mineTooLarge)
         for (id in output.tooLarge) states[id] = FilterListState.TooLarge
-        publishCompiled(ids, output.mine)
+        publishCompiled(ids, output.mine, mine.takeIf { it.isNotBlank() }?.let(::hash))
         publish()
     }
+
+    internal val hasUnrecoveredBuildFailure: Boolean
+        get() = retriesExhausted(clock()) || (myFilters.isNotBlank() && hash(myFilters) == record.failedMyFiltersHash)
+
+    internal suspend fun discardFailedCache(compiled: CompiledFilters) = withContext(serial) {
+        val ids = compiled.sources.filter { !it.isOwner }.map { it.list.id }
+        var updated = record.lists
+        for (id in ids) {
+            compiledFile(id).delete()
+            sourceFile(id).delete()
+            loaded.remove(id)
+            updated[id]?.let { entry ->
+                updated = updated + (id to entry.copy(etag = null, lastModified = null, downloadedAt = null, ruleCount = 0, skipped = 0))
+            }
+        }
+        val failedMine = if (ids.isEmpty() && compiled.sources.any { it.isOwner }) {
+            compiled.ownerHash ?: record.failedMyFiltersHash
+        } else {
+            record.failedMyFiltersHash
+        }
+        record = record.copy(
+            lists = updated,
+            signature = null,
+            buildFailures = record.buildFailures + 1,
+            lastBuildFailureAt = clock(),
+            failedMyFiltersHash = failedMine,
+        )
+        lastUpdated = record.lists.values.mapNotNull { it.downloadedAt }.maxOrNull()
+        buildError = ENGINE_BUILD_ERROR
+        if (mutableCompiled.value?.revision == compiled.revision) mutableCompiled.value = null
+        saveRecord()
+        publish()
+    }
+
+    internal suspend fun noteEngineInstalled(
+        clearListRetries: Boolean = true,
+        clearOwnerFailure: Boolean = true,
+    ) = withContext(serial) {
+        val nextFailures = if (clearListRetries) 0 else record.buildFailures
+        val nextLastFailure = if (clearListRetries) null else record.lastBuildFailureAt
+        val nextFailedMine = if (clearOwnerFailure) null else record.failedMyFiltersHash
+        val clearError = buildError == ENGINE_BUILD_ERROR && (clearListRetries || clearOwnerFailure)
+        if (nextFailures == record.buildFailures &&
+            nextLastFailure == record.lastBuildFailureAt &&
+            nextFailedMine == record.failedMyFiltersHash &&
+            !clearError
+        ) {
+            return@withContext
+        }
+        record = record.copy(
+            buildFailures = nextFailures,
+            lastBuildFailureAt = nextLastFailure,
+            failedMyFiltersHash = nextFailedMine,
+        )
+        if (clearError) buildError = null
+        saveRecord()
+        publish()
+    }
+
+    private fun clearBuildFailures() {
+        if (record.buildFailures == 0 && record.lastBuildFailureAt == null && record.failedMyFiltersHash == null && buildError != ENGINE_BUILD_ERROR) return
+        record = record.copy(buildFailures = 0, lastBuildFailureAt = null, failedMyFiltersHash = null)
+        if (buildError == ENGINE_BUILD_ERROR) buildError = null
+        saveRecord()
+    }
+
+    private fun retriesExhausted(now: Long): Boolean {
+        val snapshot = record
+        if (snapshot.buildFailures < MAX_BUILD_RETRIES) return false
+        val last = snapshot.lastBuildFailureAt ?: return true
+        val elapsed = now - last
+        return elapsed < BUILD_RETRY_COOLDOWN_MILLIS
+    }
+
+    private fun activeMyFilters(): String =
+        if (myFilters.isNotBlank() && hash(myFilters) == record.failedMyFiltersHash) "" else myFilters
 
     suspend fun rebuild() = withContext(serial) { rebuildOnSerial() }
 
@@ -365,7 +468,7 @@ class FilterLists(
         for (id in ids) if (states[id] == null) states[id] = FilterListState.Compiling
         publish()
         val started = System.nanoTime()
-        val mine = myFilters
+        val mine = activeMyFilters()
         val previous = HashMap(loaded)
         val output = withContext(workDispatcher) { compile(ids, mine, previous) }
         var counts = record.lists
@@ -394,7 +497,7 @@ class FilterLists(
             else -> null
         }
         lastBuildStats = BuildStats(output.reused, output.parsed, (System.nanoTime() - started) / 1_000_000)
-        publishCompiled(ids, output.mine)
+        publishCompiled(ids, output.mine, mine.takeIf { it.isNotBlank() }?.let(::hash))
         publish()
     }
 
@@ -404,7 +507,7 @@ class FilterLists(
         output.lists.forEach { (id, list) -> loaded[id] = list }
     }
 
-    private fun publishCompiled(ids: List<String>, mine: ParsedFilterList?) {
+    private fun publishCompiled(ids: List<String>, mine: ParsedFilterList?, ownerHash: String? = null) {
         val sources = ArrayList<EngineSource>()
         for (id in ids) {
             val list = loaded[id] ?: continue
@@ -412,7 +515,7 @@ class FilterLists(
         }
         if (mine != null) sources += EngineSource(mine, null, isOwner = true)
         revision++
-        mutableCompiled.value = CompiledFilters(sources, revision)
+        mutableCompiled.value = CompiledFilters(sources, revision, if (mine != null) ownerHash else null)
     }
 
     private class CompileOutput(
@@ -452,14 +555,17 @@ class FilterLists(
                     parsedCount++
                     runCatching { CompiledListFile.write(compiledFile(id), parsed, size, modified) }
                     parsed
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (error: FilterListTooLargeException) {
                     tooLarge += id
                     keepPrevious()
                 } catch (error: OutOfMemoryError) {
                     tooLarge += id
                     keepPrevious()
-                } catch (error: IOException) {
+                } catch (error: Throwable) {
                     failed += id
+                    compiledFile(id).delete()
                     keepPrevious()
                 }
             }
@@ -475,9 +581,13 @@ class FilterLists(
 
     private fun parseMine(text: String): ParsedFilterList? = try {
         FilterParser.parse(text, MY_FILTERS_ID, budget.maxRulesPerList, budget.maxCharsPerList)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
     } catch (error: FilterListTooLargeException) {
         null
     } catch (error: OutOfMemoryError) {
+        null
+    } catch (error: Throwable) {
         null
     }
 
@@ -513,6 +623,9 @@ class FilterLists(
                         changed = true
                         outcome = null
                         break
+                    } catch (cancelled: CancellationException) {
+                        states.remove(id)
+                        throw cancelled
                     } catch (error: NetworkUnavailableException) {
                         offline = true
                         outcome = FilterListState.Offline
@@ -525,11 +638,11 @@ class FilterLists(
             }
         } finally {
             isUpdating = false
+            isOffline = offline
+            saveRecord()
+            lastUpdated = record.lists.values.mapNotNull { it.downloadedAt }.maxOrNull()
+            publish()
         }
-        isOffline = offline
-        saveRecord()
-        lastUpdated = record.lists.values.mapNotNull { it.downloadedAt }.maxOrNull()
-        publish()
         return changed
     }
 
@@ -626,6 +739,9 @@ class FilterLists(
         const val KEY_MINE = "filters.myFilters"
         const val KEY_PHONE_DEFAULTS = "filters.phoneDefaults"
         const val MAX_LIST_BYTES = 16_000_000
+        const val MAX_BUILD_RETRIES = 2
+        const val BUILD_RETRY_COOLDOWN_MILLIS = 86_400_000L
+        internal const val ENGINE_BUILD_ERROR = "Ardia couldn’t apply your filter lists. It keeps the last version that worked."
         private const val DAY_MILLIS = 86_400_000L
 
         private val offlineDownloader = object : FilterListDownloader {
