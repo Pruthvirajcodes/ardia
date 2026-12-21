@@ -100,10 +100,7 @@ pub struct LinkDecision {
 }
 
 mod session;
-
-fn to_json<T: serde::Serialize>(value: &T) -> Value {
-    serde_json::to_value(value).unwrap_or(Value::Null)
-}
+use session::to_json;
 
 pub fn changed_tab_ids(now: &TabMap, was: &TabMap) -> Vec<TabId> {
     now.changed_ids(was)

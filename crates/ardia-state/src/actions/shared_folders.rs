@@ -1,11 +1,16 @@
 use super::*;
 
 #[derive(Default)]
+pub(super) struct SharedRemoval {
+    pub(super) allow: bool,
+    pub(super) keys: HashSet<(ProfileId, String)>,
+}
+
+#[derive(Default)]
 pub(super) struct SettleOptions {
     pub(super) moved: HashSet<TabId>,
     pub(super) restore: Option<WindowRestore>,
-    pub(super) allow_shared_removal: bool,
-    pub(super) removed_shared_keys: HashSet<(ProfileId, String)>,
+    pub(super) shared: SharedRemoval,
 }
 
 impl BrowserState {
@@ -16,7 +21,10 @@ impl BrowserState {
             ids,
             None,
             SettleOptions {
-                allow_shared_removal: true,
+                shared: SharedRemoval {
+                    allow: true,
+                    keys: HashSet::new(),
+                },
                 ..SettleOptions::default()
             },
         )
@@ -38,12 +46,23 @@ impl BrowserState {
 }
 
 impl Tx<'_> {
+    pub(super) fn can_collapse_parent_group(
+        &self,
+        parent: &TabGroup,
+        child: &TabGroup,
+        walked: &mut HashSet<GroupId>,
+    ) -> bool {
+        parent.tab_ids.len() == child.tab_ids.len()
+            && !self.s.is_shared_group(parent)
+            && walked.insert(parent.id.clone())
+    }
+
     pub(super) fn note_shared_removal(&mut self, action: &Action) {
         match action {
             Action::CloseSyncedTabs { .. }
             | Action::RestoreLayout { .. }
             | Action::Rearrange { .. } => {
-                self.allow_shared_removal = true;
+                self.shared_removal.allow = true;
             }
             Action::DeleteGroup { group }
             | Action::CloseGroup { group }
@@ -71,7 +90,8 @@ impl Tx<'_> {
         if let Some(g) = self.s.groups.get(group)
             && self.s.is_shared_group(g)
         {
-            self.removed_shared_keys
+            self.shared_removal
+                .keys
                 .insert((g.profile_id.clone(), g.pin_key().to_owned()));
         }
     }
@@ -81,8 +101,8 @@ impl Tx<'_> {
         prev: &BrowserState,
         options: &SettleOptions,
     ) {
-        let allow_removal = options.allow_shared_removal;
-        let removed_keys = &options.removed_shared_keys;
+        let allow_removal = options.shared.allow;
+        let removed_keys = &options.shared.keys;
         if allow_removal || prev.shared_folders.is_empty() {
             return;
         }
@@ -115,24 +135,6 @@ impl Tx<'_> {
         let mut next_groups = (*self.s.groups).clone();
         let mut windows = Vec::new();
         for g in emptied {
-            let tab_id = self.ids.tab();
-            let mut tab = Tab::new(
-                tab_id.clone(),
-                g.window_id.clone(),
-                g.profile_id.clone(),
-                crate::shared_folders::EMPTY_FOLDER_URL,
-                self.now,
-            );
-            tab.zoom = self.s.settings.page_zoom();
-            tab.title = crate::shared_folders::EMPTY_FOLDER_TITLE.into();
-            tab.custom_title = Some(crate::shared_folders::EMPTY_FOLDER_TITLE.into());
-            tab.page = TabPage::ASLEEP;
-            Arc::make_mut(&mut self.s.tabs).insert(tab_id.clone(), Arc::new(tab));
-            self.note_tab(&tab_id, Topics::TABS, false);
-            let mut restored = (*g).clone();
-            restored.tab_ids = vec![tab_id.clone()];
-            restored.shown_tab_ids = None;
-            next_groups.insert(restored.id.clone(), Arc::new(restored));
             let at = prev
                 .windows
                 .get(&g.window_id)
@@ -147,10 +149,8 @@ impl Tx<'_> {
                         .map(|pos| pos + 1)
                 })
                 .unwrap_or(0);
-            if let Some(w) = self.window_mut(&g.window_id) {
-                let pos = at.min(w.tab_ids.len());
-                w.tab_ids.insert(pos, tab_id);
-            }
+            let restored = self.build_empty_folder_group(&g, at);
+            next_groups.insert(restored.id.clone(), Arc::new(restored));
             if !windows.contains(&g.window_id) {
                 windows.push(g.window_id.clone());
             }
@@ -159,5 +159,30 @@ impl Tx<'_> {
         for window in &windows {
             self.reorder_window(window);
         }
+    }
+
+    pub(super) fn build_empty_folder_group(&mut self, template: &TabGroup, at: usize) -> TabGroup {
+        let tab_id = self.ids.tab();
+        let mut tab = Tab::new(
+            tab_id.clone(),
+            template.window_id.clone(),
+            template.profile_id.clone(),
+            crate::shared_folders::EMPTY_FOLDER_URL,
+            self.now,
+        );
+        tab.zoom = self.s.settings.page_zoom();
+        tab.title = crate::shared_folders::EMPTY_FOLDER_TITLE.into();
+        tab.custom_title = Some(crate::shared_folders::EMPTY_FOLDER_TITLE.into());
+        tab.page = TabPage::ASLEEP;
+        Arc::make_mut(&mut self.s.tabs).insert(tab_id.clone(), Arc::new(tab));
+        self.note_tab(&tab_id, Topics::TABS, false);
+        let mut restored = template.clone();
+        restored.tab_ids = vec![tab_id.clone()];
+        restored.shown_tab_ids = None;
+        if let Some(w) = self.window_mut(&template.window_id) {
+            let pos = at.min(w.tab_ids.len());
+            w.tab_ids.insert(pos, tab_id);
+        }
+        restored
     }
 }

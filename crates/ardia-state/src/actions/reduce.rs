@@ -82,8 +82,7 @@ impl BrowserState {
         let options = SettleOptions {
             moved: std::mem::take(&mut tx.sidebar_moves),
             restore: tx.window_restore,
-            allow_shared_removal: tx.allow_shared_removal,
-            removed_shared_keys: std::mem::take(&mut tx.removed_shared_keys),
+            shared: std::mem::take(&mut tx.shared_removal),
         };
         Ok(next.settled_with(self, now, ids, Some(out), options))
     }
@@ -101,8 +100,7 @@ impl BrowserState {
             out,
             sidebar_moves,
             window_restore,
-            allow_shared_removal,
-            removed_shared_keys,
+            shared_removal,
             ..
         } = tx;
         if out.changes.is_empty() {
@@ -117,8 +115,7 @@ impl BrowserState {
             SettleOptions {
                 moved: sidebar_moves,
                 restore: window_restore,
-                allow_shared_removal,
-                removed_shared_keys,
+                shared: shared_removal,
             },
         ))
     }

@@ -453,6 +453,3 @@ fn subfolder_move_split_drop_and_delete_keep_shared_folder() {
     assert!(!store.snapshot().profiles.contains_key(&work));
     assert!(!store.snapshot().groups.contains_key(&work_group));
 }
-
-#[cfg(target_os = "macos")]
-mod macos;

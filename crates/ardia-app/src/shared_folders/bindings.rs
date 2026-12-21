@@ -53,6 +53,7 @@ pub struct SharedFolders {
     mutations: Mutex<Mutations>,
     mutations_settled: Condvar,
     saving: Mutex<()>,
+    store_sync: Mutex<()>,
     #[cfg(test)]
     pub(crate) after_save_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     wake: Condvar,
@@ -118,6 +119,7 @@ impl SharedFolders {
             mutations: Mutex::new(Mutations::default()),
             mutations_settled: Condvar::new(),
             saving: Mutex::new(()),
+            store_sync: Mutex::new(()),
             #[cfg(test)]
             after_save_snapshot: Mutex::new(None),
             wake: Condvar::new(),
@@ -353,6 +355,7 @@ impl SharedFolders {
     }
 
     fn sync_store_shared_folders(&self) {
+        let _sync = self.store_sync.lock();
         let keys = folder_keys(&self.folders.lock());
         self.store.set_shared_folders(keys);
     }
