@@ -103,14 +103,16 @@ def common_dir_guard_config(common_dir):
 def target_guarded(directory):
     if os.environ.get("ARDIA_AGENT_GUARDS") == "1":
         return True
-    setting = effective_guard_config(directory)
-    if setting is not None:
-        return setting
     target_common = common_dir_of(directory)
+    setting = effective_guard_config(directory)
+    if target_common is not None and setting is not None:
+        return setting
     launched_for = os.environ.get("ARDIA_GUARD_COMMON_DIR")
     if launched_for and (target_common is None or target_common == os.path.realpath(launched_for)):
         if common_dir_guard_config(launched_for) is True:
             return True
+    if target_common is None and setting is not None:
+        return setting
     if effective_guard_config(cwd) is True:
         cwd_common = common_dir_of(cwd)
         if target_common is not None and target_common == cwd_common:
@@ -320,6 +322,9 @@ class Shell:
         return self.copy()
 
 
+GIT_VALUE_OPTIONS = {"-c", "--config-env", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
+
+
 def git_parts(words):
     git_dirs = []
     index = 1
@@ -331,7 +336,7 @@ def git_parts(words):
         elif word.startswith("-C") and len(word) > 2:
             git_dirs.append(word[2:])
             index += 1
-        elif word == "-c" and index + 1 < len(words):
+        elif word in GIT_VALUE_OPTIONS and index + 1 < len(words):
             index += 2
         elif word.startswith("-"):
             index += 1
@@ -345,7 +350,15 @@ def git_parts(words):
 def resolve_git_dirs(base, git_dirs):
     directory = base
     for step in git_dirs:
-        directory = joined(directory, step)
+        step_path = expanded(step)
+        if not step_path:
+            continue
+        if os.path.isabs(step_path):
+            candidate = step_path
+        else:
+            base_phys = os.path.realpath(directory) if os.path.exists(directory) else directory
+            candidate = os.path.join(base_phys, step_path)
+        directory = os.path.realpath(candidate) if os.path.exists(candidate) else os.path.normpath(candidate)
     return directory
 
 
@@ -2165,7 +2178,8 @@ def unchecked_push():
         if guarded:
             guarded_pushes.append((args, guarded))
     if not guarded_pushes:
-        if not any(subcommand == "push" for subcommand, _, _ in commands) and target_guarded(cwd):
+        candidate_dirs = [cwd, *(directory for _, _, directories in commands for directory in directories)]
+        if not any(subcommand == "push" for subcommand, _, _ in commands) and any(target_guarded(directory) for directory in candidate_dirs):
             if MAIN_PUSH_VARIABLE in command and sets_main_override(command):
                 return inline_override_message()
             overridden = push_config_override(command) if "push" in command else None

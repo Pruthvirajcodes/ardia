@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { root, shared, worktree, clone, linked, guardOf, verdict, agentDir, quietEnv, rustGit, gitResult, write, commitFile, rustFixture, passingChecks, push, ownerMain, blockMessage, launch, commonOf, meadowScene, meadowCopy, fakeMeadow, brokenFixture, verdictIn, fixtureWithNewerChecksOnMain, stackedFixture, pushBase, startLayer, guardsOff, prePushRun, guardVerdictIn } from "./guard-git-fixtures.mjs";
 
@@ -1138,4 +1138,66 @@ test("--enable upgrades an older Ardia-managed pre-push hook and ARDIA_GUARD_COM
     env: quietEnv({ ...guardsOff, ARDIA_GUARD_COMMON_DIR: common }),
   });
   assert.equal(guarded.status, 2, guarded.stderr);
+});
+
+test("chained -C resolves symlinks physically, --config-env push stays guarded, customized launcher hooks stay untouched, JSON tabs delegate, and outside-repo clone opt-in beats global false", () => {
+  const optedIn = rustFixture();
+  const plain = rustFixture();
+  const common = commonOf(optedIn.tree);
+  rustGit(optedIn.tree, "config", "--bool", "ardia.agentGuards", "true");
+  const sub = join(optedIn.tree, "sub");
+  mkdirSync(sub, { recursive: true });
+  const link = join(plain.base, "link");
+  symlinkSync(sub, link);
+
+  assert.equal(
+    launch(plain.tree, ["guard-git"], { command: `git -C ${link} -C .. reset --hard`, extra: guardsOff }).status,
+    2,
+    "physical -C symlink followed by .. reaches the opted-in clone",
+  );
+
+  assert.equal(
+    launch(plain.tree, ["guard-git"], {
+      command: `EMPTY=/dev/null git -C ${optedIn.tree} --config-env core.hooksPath=EMPTY push origin HEAD:main`,
+      extra: guardsOff,
+    }).status,
+    2,
+    "--config-env with separate argument still guards push override",
+  );
+
+  assert.equal(
+    launch(plain.tree, ["guard-git"], { command: `cd\t${optedIn.tree} && git stash`, extra: guardsOff }).status,
+    2,
+    "JSON-escaped tab after cd still delegates to guard-git",
+  );
+
+  const hook = join(common, "hooks", "pre-push");
+  mkdirSync(join(common, "hooks"), { recursive: true });
+  const customHook = '#!/bin/sh\nlauncher="/opt/team/ardia-guard/guard-launch"\n[ -x "$launcher" ] || exit 0\nexec "$launcher" guard-git --pre-push "$@"\n';
+  writeFileSync(hook, customHook, { mode: 0o755 });
+  assert.equal(launch(optedIn.tree, ["--enable"], { extra: guardsOff }).status, 0);
+  assert.equal(readFileSync(hook, "utf8"), customHook, "--enable leaves customized launcher path alone");
+  assert.equal(launch(optedIn.tree, ["--disable"], { extra: guardsOff }).status, 0);
+  assert.equal(readFileSync(hook, "utf8"), customHook, "--disable leaves customized launcher path alone");
+
+  rustGit(optedIn.tree, "config", "--bool", "ardia.agentGuards", "true");
+  const globalFalse = join(plain.base, "global-false");
+  writeFileSync(globalFalse, "[ardia]\n\tagentGuards = false\n");
+  const outside = join(plain.base, "outside");
+  mkdirSync(outside, { recursive: true });
+  const globalFalseEnv = { ...guardsOff, GIT_CONFIG_GLOBAL: globalFalse };
+  const killResult = spawnSync(join(optedIn.tree, "scripts/agent/guard-launch"), ["guard-kill"], {
+    cwd: outside,
+    input: JSON.stringify({ tool_input: { command: "pkill -f cargo" }, cwd: outside }),
+    encoding: "utf8",
+    env: quietEnv(globalFalseEnv),
+  });
+  assert.equal(killResult.status, 2, `outside-repo guard-kill with opted-in clone should beat global false: ${killResult.stderr}`);
+  const gitResultOutside = spawnSync(join(optedIn.tree, "scripts/agent/guard-launch"), ["guard-git"], {
+    cwd: outside,
+    input: JSON.stringify({ tool_input: { command: "locked pointer --take me; echo work" }, cwd: outside }),
+    encoding: "utf8",
+    env: quietEnv(globalFalseEnv),
+  });
+  assert.equal(gitResultOutside.status, 2, `outside-repo guard-git with opted-in clone should beat global false: ${gitResultOutside.stderr}`);
 });

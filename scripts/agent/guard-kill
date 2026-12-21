@@ -27,6 +27,7 @@ def agent_guards_enabled(directories):
         if isinstance(directory, str) and directory and directory not in places:
             places.append(directory)
     saw_repo = False
+    outside_setting = None
     for directory in places:
         try:
             in_repo = subprocess.run(
@@ -37,10 +38,12 @@ def agent_guards_enabled(directories):
             )
         except Exception:
             continue
-        if setting.returncode == 0:
-            return setting.stdout.strip() == "true"
         if in_repo:
             saw_repo = True
+            if setting.returncode == 0:
+                return setting.stdout.strip() == "true"
+        elif setting.returncode == 0 and outside_setting is None:
+            outside_setting = setting.stdout.strip() == "true"
     launched_for = os.environ.get("ARDIA_GUARD_COMMON_DIR")
     if launched_for and not saw_repo:
         try:
@@ -51,7 +54,7 @@ def agent_guards_enabled(directories):
                 return True
         except Exception:
             pass
-    return False
+    return outside_setting is True
 
 
 if not agent_guards_enabled([payload.get("cwd") if isinstance(payload, dict) else None, os.getcwd()]):

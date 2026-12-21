@@ -62,7 +62,8 @@ is_managed_hook() {
     NR == 1 && $0 == "#!/bin/sh" { next }
     /^[[:space:]]*$/ { next }
     /^[[:space:]]*# ardia-agent-guard/ { next }
-    /^launcher=".*ardia-guard\/guard-launch"$/ { next }
+    $0 == "launcher=\"$(git rev-parse --path-format=absolute --git-common-dir)/ardia-guard/guard-launch\"" { next }
+    $0 == "launcher=\"$(git rev-parse --git-common-dir)/ardia-guard/guard-launch\"" { next }
     /^\[ -x "\$launcher" \] \|\| exit 0$/ { next }
     /^exec "\$launcher" guard-git --pre-push "\$@"$/ { next }
     { exit 1 }
@@ -108,26 +109,22 @@ guards_enabled() {
     effective_guard_setting
     return $?
   fi
-  effective_guard_setting
-  status=$?
-  [ "$status" -ne 2 ] && return "$status"
   if [ -n "${ARDIA_GUARD_COMMON_DIR:-}" ]; then
-    effective_guard_setting --git-dir="$ARDIA_GUARD_COMMON_DIR"
-    status=$?
-    [ "$status" -ne 2 ] && return "$status"
+    effective_guard_setting --git-dir="$ARDIA_GUARD_COMMON_DIR" && return 0
   fi
   if git -C "$here" rev-parse --git-dir >/dev/null 2>&1; then
-    effective_guard_setting -C "$here"
-    return $?
+    effective_guard_setting -C "$here" && return 0
+  elif [ -n "$common" ]; then
+    effective_guard_setting --git-dir="$common" && return 0
   fi
-  [ -n "$common" ] && effective_guard_setting --git-dir="$common"
+  effective_guard_setting
 }
 
 may_cross_checkout() {
   case "$1" in
     *git*)
       case "$1" in
-        *-C* | *--git-dir* | *--work-tree* | *GIT_DIR* | *GIT_WORK_TREE* | *"cd "* | *"cd	"* | *pushd*) return 0 ;;
+        *-C* | *--git-dir* | *--work-tree* | *GIT_DIR* | *GIT_WORK_TREE* | *"cd "* | *"cd	"* | *'cd\t'* | *'cd\u0009'* | *pushd*) return 0 ;;
       esac
       ;;
   esac
@@ -194,7 +191,7 @@ elif [ "$change_base" -eq 1 ]; then
   if [ -n "$blob" ] && [ -x "$store/$name-$blob" ]; then
     exec "$store/$name-$blob" "$@"
   fi
-  [ -x "$here/$name" ] && exec "$here/$name" "$@"
+  [ -x "$here/$name" ] && ARDIA_GUARD_COMMON_DIR="$common" exec "$here/$name" "$@"
   exit 0
 elif [ "$pre_push" -ne 1 ]; then
   if [ "$name" = guard-git ]; then
@@ -225,7 +222,7 @@ if [ -n "$blob" ]; then
   fi
   [ -x "$cached" ] && ARDIA_GUARD_COMMON_DIR="$common" exec "$cached" "$@"
 fi
-[ -x "$here/$name" ] && exec "$here/$name" "$@"
+[ -x "$here/$name" ] && ARDIA_GUARD_COMMON_DIR="$common" exec "$here/$name" "$@"
 [ "$name" = guard-git ] && [ "${1:-}" = --pre-push ] && top="$(git rev-parse --show-toplevel 2>/dev/null)" &&
   [ -x "$top/scripts/agent/guard-git" ] && exec "$top/scripts/agent/guard-git" "$@"
 exit 0
