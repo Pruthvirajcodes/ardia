@@ -459,11 +459,12 @@ class ContentBlockerTest {
     }
 
     @Test
-    fun offlineUpdateNowAfterAFailedUpdateKeepsTheWorkingEngineWhileDisablingAllListsClearsIt() = runBlocking {
+    fun offlineUpdateNowAfterAFailedUpdateKeepsTheWorkingEngineEvenWithMyFiltersWhileDisablingAllListsClearsIt() = runBlocking {
         Fixture(catalog).use { fixture ->
             fixture.serveSamples()
             val shouldFail = AtomicBoolean(false)
             val lists = fixture.lists()
+            lists.applyMyFilters("||my-custom-rule.example^")
             val blocker = ContentBlocker(
                 BlockingSettings(fixture.store),
                 lists,
@@ -478,6 +479,7 @@ class ContentBlockerTest {
             blocker.refreshIfDue(fixture.clock.now)
             assertTrue(blocker.state.value is ContentBlockerState.Ready)
             assertTrue(blocker.blocks("https://000491b06a.com/x", "https://news.test/", false))
+            assertTrue(blocker.blocks("https://my-custom-rule.example/ad.js", "https://news.test/", false))
 
             shouldFail.set(true)
             fixture.downloader.serve("https://lists.test/easylist.txt", resource("easylist-sample.txt") + "\n||broken-v2.example^\n")
@@ -486,6 +488,7 @@ class ContentBlockerTest {
             assertEquals(FilterLists.ENGINE_BUILD_ERROR, lists.state.value.buildError)
             assertFalse(lists.sourceFile("easylist").exists())
             assertTrue(blocker.blocks("https://000491b06a.com/x", "https://news.test/", false))
+            assertTrue(blocker.blocks("https://my-custom-rule.example/ad.js", "https://news.test/", false))
 
             shouldFail.set(false)
             fixture.downloader.online = false
@@ -493,10 +496,40 @@ class ContentBlockerTest {
             assertTrue(blocker.state.value is ContentBlockerState.Failed)
             assertEquals(FilterLists.ENGINE_BUILD_ERROR, lists.state.value.buildError)
             assertTrue(blocker.blocks("https://000491b06a.com/x", "https://news.test/", false))
+            assertTrue(blocker.blocks("https://my-custom-rule.example/ad.js", "https://news.test/", false))
 
             lists.setEnabled("easylist", false).join()
             lists.setEnabled("easyprivacy", false).join()
             lists.setEnabled("fanboy-cookiemonster", false).join()
+            blocker.syncEngine()
+            assertTrue(blocker.state.value is ContentBlockerState.Ready)
+            assertFalse(blocker.blocks("https://000491b06a.com/x", "https://news.test/", false))
+            assertTrue(blocker.blocks("https://my-custom-rule.example/ad.js", "https://news.test/", false))
+            assertTrue(blocker.blocks("https://securepubads.g.doubleclick.net/gpt.js", "https://news.test/", false))
+        }
+    }
+
+    @Test
+    fun disablingACachedListRemovesItsRulesEvenWhenAnotherEnabledListHasNoCache() = runBlocking {
+        val twoListCatalog = FilterListCatalog(
+            "test",
+            listOf(
+                Fixture.entry("easylist"),
+                Fixture.entry("easyprivacy", off = true, group = "privacy"),
+            ),
+        )
+        Fixture(twoListCatalog).use { fixture ->
+            fixture.downloader.serve("https://lists.test/easylist.txt", resource("easylist-sample.txt"))
+            val lists = fixture.lists()
+            val blocker = ContentBlocker(BlockingSettings(fixture.store), lists, fixture.scope)
+            blocker.refreshIfDue(fixture.clock.now)
+            assertTrue(blocker.blocks("https://000491b06a.com/x", "https://news.test/", false))
+
+            fixture.downloader.online = false
+            lists.setEnabled("easyprivacy", true).join()
+            assertFalse(lists.sourceFile("easyprivacy").exists())
+
+            lists.setEnabled("easylist", false).join()
             blocker.syncEngine()
             assertTrue(blocker.state.value is ContentBlockerState.Ready)
             assertFalse(blocker.blocks("https://000491b06a.com/x", "https://news.test/", false))

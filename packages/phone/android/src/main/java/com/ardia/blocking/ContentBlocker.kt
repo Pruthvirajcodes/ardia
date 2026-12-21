@@ -42,7 +42,6 @@ class ContentBlocker(
     private val installLock = Mutex()
     private var prepared = false
     private var installedRevision = -1L
-    private var installedListEngine = false
     private val engineRevision = MutableStateFlow(0L)
 
     @Volatile
@@ -183,10 +182,6 @@ class ContentBlocker(
         val current = filterLists.compiled.value ?: return@withLock false
         val latest = if (current.revision > compiled.revision) current else compiled
         if (latest.revision <= installedRevision) return@withLock true
-        if (latest.sources.isEmpty() && latest.hasEnabledLists && installedListEngine) {
-            installedRevision = latest.revision
-            return@withLock false
-        }
         val built = withContext(workDispatcher) {
             try {
                 BuildResult.Success(engineBuilder(seeds + latest.sources))
@@ -201,7 +196,6 @@ class ContentBlocker(
                 val next = built.engine
                 engine = next
                 installedRevision = latest.revision
-                installedListEngine = latest.sources.any { !it.isOwner }
                 engineRevision.value += 1
                 mutableState.value = ContentBlockerState.Ready(filterLists.state.value.lastUpdated)
                 if (latest.sources.isNotEmpty()) {
