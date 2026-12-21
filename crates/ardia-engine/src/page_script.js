@@ -2245,10 +2245,23 @@
         shadowObservers.length = 0;
         observedShadowRoots.clear();
       };
+      const scanShadowRoot = (root) => {
+        if (!root || typeof root.querySelectorAll !== "function") return;
+        for (const m of root.querySelectorAll("video, audio")) watchShadowPlaying(m);
+        const nested = shadowTreeIn(root, 0, { media: [], roots: [] });
+        for (const inner of nested.roots) observeShadowTarget(inner);
+        for (const m of nested.media) watchShadowPlaying(m);
+      };
       const observeShadowTarget = (target) => {
         if (!nativeMutationObserver || !target || observedShadowRoots.has(target)) return;
         observedShadowRoots.add(target);
-        const observer = new nativeMutationObserver(watchShadowMediaPlaying);
+        const observer = new nativeMutationObserver(
+          guard(() => {
+            if (!pendingOffer) return;
+            if (target === document) watchShadowMediaPlaying();
+            else scanShadowRoot(target);
+          }),
+        );
         observer.observe(target, { childList: true, subtree: true });
         shadowObservers.push(observer);
       };
@@ -2291,11 +2304,30 @@
         for (const root of tree.roots) observeShadowTarget(root);
         for (const m of tree.media) watchShadowPlaying(m);
       });
-      const styleVisible = (el) => {
+      const attachShadowDescriptor = typeof Element === "function" ? Object.getOwnPropertyDescriptor(Element.prototype, "attachShadow") : null;
+      if (attachShadowDescriptor && typeof attachShadowDescriptor.value === "function" && attachShadowDescriptor.configurable) {
+        Object.defineProperty(Element.prototype, "attachShadow", {
+          ...attachShadowDescriptor,
+          value: asNative(attachShadowDescriptor.value, (target, self, args) => {
+            const root = apply(target, self, args);
+            if (pendingOffer && root) {
+              guard(() => {
+                observeShadowTarget(root);
+                scanShadowRoot(root);
+              })();
+            }
+            return root;
+          }),
+        });
+      }
+      const styleVisible = (el, checkVisibility) => {
         const style = getComputedStyle(el);
-        return style.display !== "none" && style.visibility !== "hidden" && style.visibility !== "collapse" && !(parseFloat(style.opacity) <= 0);
+        if (style.display === "none" || style.contentVisibility === "hidden" || parseFloat(style.opacity) <= 0) return false;
+        if (checkVisibility && (style.visibility === "hidden" || style.visibility === "collapse")) return false;
+        return true;
       };
       const parentOrHost = (node) => {
+        if (node.assignedSlot) return node.assignedSlot;
         if (node.parentElement) return node.parentElement;
         if (node.parentNode && node.parentNode.host) return node.parentNode.host;
         const root = typeof node.getRootNode === "function" ? node.getRootNode() : null;
@@ -2305,7 +2337,7 @@
         const r = el.getBoundingClientRect();
         if (!(r.width > 1 && r.height > 1)) return false;
         for (let node = el, depth = 0; node && depth < 32; node = parentOrHost(node), depth++) {
-          if (!styleVisible(node)) return false;
+          if (!styleVisible(node, node === el)) return false;
         }
         return true;
       };

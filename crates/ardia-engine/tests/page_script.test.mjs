@@ -250,6 +250,15 @@ function loadPageScript({ scriptPath = process.env.PAGE_SCRIPT_PATH || defaultSc
     setAttribute(name, value) {
       this._attrs.set(name, String(value));
     }
+    attachShadow(init = {}) {
+      const root = {
+        host: this,
+        _media: [],
+        querySelectorAll: (selector) => (selector === "video, audio" ? root._media : []),
+      };
+      if (init.mode === "open") this.shadowRoot = root;
+      return root;
+    }
     closest(selector) {
       if (selector === "a[href]") {
         let cur = this;
@@ -1102,8 +1111,8 @@ test("a shadow-root video playing cancels the offer a click armed in a subframe"
   assert.deepEqual(drmReports(env), []);
 });
 
-test("Widevine keys refused without a click stay quiet when a video's ancestor or shadow host is hidden by opacity or visibility", async () => {
-  for (const style of [{ opacity: "0" }, { visibility: "hidden" }, { visibility: "collapse" }, { display: "none" }]) {
+test("Widevine keys refused without a click stay quiet when a video or its flat-tree ancestor is hidden, while allowing visible descendants of hidden ancestors", async () => {
+  for (const style of [{ opacity: "0" }, { display: "none" }, { contentVisibility: "hidden" }]) {
     const wrapped = loadPageScript();
     const wrapper = new wrapped.sandbox.HTMLElement({ localName: "div" });
     wrapper._style = style;
@@ -1129,7 +1138,64 @@ test("Widevine keys refused without a click stay quiet when a video's ancestor o
     assert.equal(graceTimers(shadowed), 0, `shadow host ${JSON.stringify(style)}`);
     shadowed.flushTimers();
     assert.deepEqual(drmReports(shadowed), [], `shadow host ${JSON.stringify(style)}`);
+
+    const slotted = loadPageScript();
+    const slottedVideo = shownVideo(slotted);
+    const slotHost = new slotted.sandbox.HTMLElement({ localName: "div" });
+    const shadowWrapper = new slotted.sandbox.HTMLElement({ localName: "div" });
+    shadowWrapper._style = style;
+    const slot = new slotted.sandbox.HTMLElement({ localName: "slot", parentElement: shadowWrapper });
+    slottedVideo._parentElement = slotHost;
+    slottedVideo.assignedSlot = slot;
+    slotted.setPageMedia([slottedVideo]);
+    await refuseWidevineKeys(slotted);
+    assert.equal(graceTimers(slotted), 0, `slotted wrapper ${JSON.stringify(style)}`);
+    slotted.flushTimers();
+    assert.deepEqual(drmReports(slotted), [], `slotted wrapper ${JSON.stringify(style)}`);
   }
+
+  for (const style of [{ visibility: "hidden" }, { visibility: "collapse" }]) {
+    const hiddenSelf = loadPageScript();
+    const video = shownVideo(hiddenSelf);
+    video._style = style;
+    hiddenSelf.setPageMedia([video]);
+    await refuseWidevineKeys(hiddenSelf);
+    assert.equal(graceTimers(hiddenSelf), 0, `video ${JSON.stringify(style)}`);
+  }
+
+  const visibleChild = loadPageScript();
+  const hiddenParent = new visibleChild.sandbox.HTMLElement({ localName: "div" });
+  hiddenParent._style = { visibility: "hidden" };
+  const video = shownVideo(visibleChild);
+  video._parentElement = hiddenParent;
+  video._style = { visibility: "visible" };
+  visibleChild.setPageMedia([video]);
+  await refuseWidevineKeys(visibleChild);
+  assert.equal(graceTimers(visibleChild), 1);
+  visibleChild.flushTimers();
+  assert.equal(drmReports(visibleChild).length, 1);
+});
+
+test("a shadow root attached to an existing host during grace is observed without a light-DOM mutation", async () => {
+  const env = loadPageScript();
+  const visible = shownVideo(env);
+  const host = new env.sandbox.HTMLElement({ localName: "div" });
+  env.setPageMedia([visible]);
+  env.setPageHosts([host]);
+  await refuseWidevineKeys(env);
+  assert.equal(graceTimers(env), 1);
+
+  const root = host.attachShadow({ mode: "open" });
+  assert.equal(env.activeObserversFor(root), 1);
+
+  const replacement = shownVideo(env);
+  root._media = [replacement];
+  env.triggerMutations(root);
+  env.dispatchAlong([root, replacement], mediaEvent("playing", replacement));
+  assert.equal(graceTimers(env), 0);
+  assert.equal(env.activeObserversFor(root), 0);
+  env.flushTimers();
+  assert.deepEqual(drmReports(env), []);
 });
 
 test("a shadow-root video replaced during the grace period still cancels the pending offer when it plays, and observers disconnect afterwards", async () => {
