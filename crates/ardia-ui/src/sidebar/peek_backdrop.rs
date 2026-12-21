@@ -77,6 +77,15 @@ impl RenderOnce for SidebarBackdrop {
             backdrop.layers,
             fallback.under,
         )
+        .when(window.composites_visual_effects(), |panel| {
+            let x = self.panel.x + self.panel.w / 2.0;
+            let colour = |y| fallback.color_at(self.window, [x, y]);
+            panel.bg(gpui::linear_gradient(
+                180.0,
+                gpui::linear_color_stop(colour(self.panel.y), 0.0),
+                gpui::linear_color_stop(colour(self.panel.bottom()), 1.0),
+            ))
+        })
         .children(self.painted.map(|painted| panel_element(painted, radius)))
     }
 }
@@ -120,15 +129,21 @@ pub(crate) fn hover_card_surface(
 ) -> gpui::Stateful<gpui::Div> {
     let radius = ardia_theme::tokens::radius::card();
     look.p
-        .sidebar_hover_panel(panel.w(px(frame.w)), radius, |shell| {
-            shell
-                .shadow(panel_shadow(look))
-                .shadow_outside_only()
-                .child(
-                    SidebarBackdrop::new("hover-card-backdrop", look, window, frame, radius)
-                        .painted(painted),
-                )
-        })
+        .sidebar_hover_panel(
+            panel
+                .w(px(frame.w))
+                .child(crate::content::web_slot::page_hole(radius)),
+            radius,
+            |shell| {
+                shell
+                    .shadow(panel_shadow(look))
+                    .shadow_outside_only()
+                    .child(
+                        SidebarBackdrop::new("hover-card-backdrop", look, window, frame, radius)
+                            .painted(painted),
+                    )
+            },
+        )
         .child(body)
         .when(!look.glass, |this| this.child(panel_rim(look, radius)))
 }
