@@ -261,9 +261,21 @@ run() {
   if [[ "$sig_flags" == II ]]; then
     AC_LOCKED_HELD="$held_list" AC_LOCKED_AS="$as" AC_LOCKED_STARTED="" AC_LOCKED_RAN="" AC_LOCKED_QUIET_BUSY="" "$@" &
   else
-    AC_LOCKED_HELD="$held_list" AC_LOCKED_AS="$as" AC_LOCKED_STARTED="" AC_LOCKED_RAN="" AC_LOCKED_QUIET_BUSY="" \
-      perl -e 'use Errno qw(ENOENT); my $f = shift; $SIG{INT} = "DEFAULT" if substr($f, 0, 1) eq "D"; $SIG{QUIT} = "DEFAULT" if substr($f, 1, 1) eq "D"; exec { $ARGV[0] } @ARGV; my $err = $!; my $code = $!{ENOENT} ? 127 : 126; print STDERR "locked: cannot run $ARGV[0]: $err\n"; exit($code);' \
-      -- "$sig_flags" "$@" &
+    local cmd_kind=""
+    if [[ "$1" != */* ]]; then
+      local exported_fns; exported_fns=$(declare -Fx 2>/dev/null)
+      if grep -Fqx "declare -fx $1" <<<"$exported_fns" || [[ "$(type -t -- "$1" 2>/dev/null)" == builtin ]]; then
+        cmd_kind=shell
+      fi
+    fi
+    local exec_pl='use Errno qw(ENOENT); my $f = shift; $SIG{INT} = "DEFAULT" if substr($f, 0, 1) eq "D"; $SIG{QUIT} = "DEFAULT" if substr($f, 1, 1) eq "D"; exec { $ARGV[0] } @ARGV; my $err = $!; my $code = $!{ENOENT} ? 127 : 126; print STDERR "locked: cannot run $ARGV[0]: $err\n"; exit($code);'
+    if [[ "$cmd_kind" == shell ]]; then
+      AC_LOCKED_HELD="$held_list" AC_LOCKED_AS="$as" AC_LOCKED_STARTED="" AC_LOCKED_RAN="" AC_LOCKED_QUIET_BUSY="" \
+        perl -e "$exec_pl" -- "$sig_flags" "${BASH:-bash}" -c '"$@"' _ "$@" &
+    else
+      AC_LOCKED_HELD="$held_list" AC_LOCKED_AS="$as" AC_LOCKED_STARTED="" AC_LOCKED_RAN="" AC_LOCKED_QUIET_BUSY="" \
+        perl -e "$exec_pl" -- "$sig_flags" "$@" &
+    fi
   fi
   child=$!
   trap 'kill -INT "$child" 2>/dev/null; wait "$child"; release_held; exit 130' INT

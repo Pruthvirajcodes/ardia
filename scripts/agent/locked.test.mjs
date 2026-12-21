@@ -416,7 +416,6 @@ test("locked cargo finds Homebrew's keg-only rustup cargo when neither PATH nor 
   assert.equal(result.stdout.trim(), "rustup-cargo");
 });
 
-<<<<<<< HEAD
 function recordlessDir(root, name, ageSeconds) {
   const dir = join(root, `ac-${name}.lock`);
   mkdirSync(dir);
@@ -574,4 +573,26 @@ test("commands run under locked keep the caller's SIGINT disposition and receive
   await until(() => existsSync(caught) && readFileSync(caught, "utf8").trim() === "caught", 5_000, "the bash command under locked to receive forwarded SIGINT");
   assert.equal(readFileSync(caught, "utf8").trim(), "caught");
   assert.equal(await exited, 130);
+});
+
+test("locked still runs bash builtins and exported functions while reporting exec failures", { skip: !canLock && "needs lockf or flock" }, (t) => {
+  const { root, env } = lockRoot(t);
+  const colon = spawnSync(locked, ["perflab", "--wait", "10", "--", ":"], { env, encoding: "utf8", timeout: 20_000 });
+  assert.equal(colon.status, 0, colon.stderr);
+
+  const fnRun = spawnSync("bash", ["-c", `my_locked_fn() { printf 'fn:%s\\n' "$1"; }; export -f my_locked_fn; "$1" perflab --wait 10 -- my_locked_fn ok`, "_", locked], {
+    env,
+    encoding: "utf8",
+    timeout: 20_000,
+  });
+  assert.equal(fnRun.status, 0, fnRun.stderr);
+  assert.equal(fnRun.stdout.trim(), "fn:ok");
+
+  const missing = spawnSync(locked, ["perflab", "--wait", "10", "--", "locked-no-such-binary-xyz"], { env, encoding: "utf8", timeout: 20_000 });
+  assert.equal(missing.status, 127, missing.stderr);
+
+  const nonExec = join(root, "not-exec");
+  writeFileSync(nonExec, "#!/bin/bash\nexit 0\n", { mode: 0o644 });
+  const denied = spawnSync(locked, ["perflab", "--wait", "10", "--", nonExec], { env, encoding: "utf8", timeout: 20_000 });
+  assert.equal(denied.status, 126, denied.stderr);
 });
