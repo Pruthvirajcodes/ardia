@@ -3,6 +3,9 @@ package com.ardia.blocking
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -322,6 +325,136 @@ class ContentBlockerTest {
             blocker.prepare()
             assertTrue(blocker.state.value is ContentBlockerState.Ready)
             assertTrue(blocker.blocks("https://000491b06a.com/x", "https://news.test/", false))
+        }
+    }
+
+    @Test
+    fun offlineUpdateNowRetriesAndRestoresQuarantinedMyFiltersAfterADownloadedListBuild() = runBlocking {
+        Fixture(catalog).use { fixture ->
+            fixture.downloader.online = false
+            val lists = fixture.lists()
+            lists.applyMyFilters("||owner-only.example^")
+            val failOwner = AtomicBoolean(true)
+            val ownerAttempts = AtomicInteger(0)
+            val blocker = ContentBlocker(
+                BlockingSettings(fixture.store),
+                lists,
+                fixture.scope,
+                workDispatcher = Dispatchers.Default,
+                engineBuilder = { sources ->
+                    if (sources.any { it.isOwner }) {
+                        ownerAttempts.incrementAndGet()
+                        if (failOwner.get()) throw IllegalStateException("owner rules failed")
+                    }
+                    FilterEngine.build(sources)
+                },
+            )
+            blocker.prepare()
+            assertEquals(1, ownerAttempts.get())
+            assertTrue(blocker.state.value is ContentBlockerState.Failed)
+            assertTrue(lists.hasUnrecoveredBuildFailure)
+            assertFalse(blocker.blocks("https://owner-only.example/ad.js", "https://news.test/", false))
+
+            fixture.downloader.online = true
+            fixture.serveSamples()
+            blocker.refreshIfDue(fixture.clock.now)
+            assertTrue(blocker.state.value is ContentBlockerState.Ready)
+            assertTrue(blocker.blocks("https://000491b06a.com/x", "https://news.test/", false))
+            assertFalse(blocker.blocks("https://owner-only.example/ad.js", "https://news.test/", false))
+            assertTrue(lists.hasUnrecoveredBuildFailure)
+
+            fixture.downloader.online = false
+            failOwner.set(false)
+            blocker.refreshIfDue(fixture.clock.now, force = true)
+            assertEquals(2, ownerAttempts.get())
+            assertTrue(blocker.state.value is ContentBlockerState.Ready)
+            assertFalse(lists.hasUnrecoveredBuildFailure)
+            assertEquals(1, lists.state.value.myFiltersResult.ruleCount)
+            assertTrue(blocker.blocks("https://owner-only.example/ad.js", "https://news.test/", false))
+            assertTrue(blocker.blocks("https://000491b06a.com/x", "https://news.test/", false))
+        }
+    }
+
+    @Test
+    fun aStaleFailedInstallDoesNotEvictANewerRevisionsDiskCacheOrBreakOfflineRestart() = runBlocking {
+        Fixture(catalog).use { fixture ->
+            fixture.serveSamples()
+            ContentBlocker(BlockingSettings(fixture.store), fixture.lists(), fixture.scope).refreshIfDue(fixture.clock.now)
+
+            val lists = fixture.lists()
+            val firstBuildEntered = CompletableDeferred<Unit>()
+            val releaseFirstBuild = CompletableDeferred<Unit>()
+            val failFirst = AtomicBoolean(true)
+            val blocker = ContentBlocker(
+                BlockingSettings(fixture.store),
+                lists,
+                fixture.scope,
+                workDispatcher = Dispatchers.Default,
+                engineBuilder = { sources ->
+                    if (sources.any { it.list.id == "easylist" } && failFirst.getAndSet(false)) {
+                        firstBuildEntered.complete(Unit)
+                        runBlocking { releaseFirstBuild.await() }
+                        throw IllegalStateException("stale v1 build failed")
+                    }
+                    FilterEngine.build(sources)
+                },
+            )
+
+            val prepareJob = async { blocker.prepare() }
+            firstBuildEntered.await()
+
+            fixture.clock.advanceDays(1.0)
+            fixture.downloader.serve(
+                "https://lists.test/easylist.txt",
+                resource("easylist-sample.txt") + "\n||v2-only.example^\n",
+                etag = "\"v2\"",
+            )
+            lists.updateNow()
+            val newerRevision = lists.compiled.value!!.revision
+            assertTrue(newerRevision > 1L)
+
+            releaseFirstBuild.complete(Unit)
+            prepareJob.await()
+            blocker.syncEngine()
+
+            assertTrue(blocker.state.value is ContentBlockerState.Ready)
+            assertTrue(lists.sourceFile("easylist").isFile)
+            assertTrue(lists.compiledFile("easylist").isFile)
+            assertEquals(fixture.clock.now, lists.list("easylist")?.updatedAt)
+            assertTrue(blocker.blocks("https://v2-only.example/ad.js", "https://news.test/", false))
+
+            fixture.downloader.online = false
+            val relaunchedLists = fixture.lists()
+            val relaunchedBlocker = ContentBlocker(BlockingSettings(fixture.store), relaunchedLists, fixture.scope)
+            relaunchedBlocker.prepare()
+            assertEquals(0, relaunchedLists.lastBuildStats.parsed)
+            assertEquals(3, relaunchedLists.lastBuildStats.reused)
+            assertTrue(relaunchedBlocker.state.value is ContentBlockerState.Ready)
+            assertTrue(relaunchedBlocker.blocks("https://v2-only.example/ad.js", "https://news.test/", false))
+        }
+    }
+
+    @Test
+    fun discardFailedCacheOnlyEvictsListsMatchingTheFailedSourceSnapshot() = runBlocking {
+        Fixture(catalog).use { fixture ->
+            fixture.serveSamples()
+            val lists = fixture.lists()
+            lists.updateNow()
+            val failedSnapshot = lists.compiled.value!!
+
+            val replacedSource = lists.sourceFile("easylist")
+            val updatedText = replacedSource.readText() + "\n||replacement-v2.example^\n"
+            replacedSource.writeText(updatedText)
+            replacedSource.setLastModified(replacedSource.lastModified() + 2_000L)
+
+            lists.discardFailedCache(failedSnapshot)
+
+            assertTrue(lists.sourceFile("easylist").isFile)
+            assertTrue(lists.compiledFile("easylist").isFile)
+            assertEquals(fixture.clock.now, lists.list("easylist")?.updatedAt)
+            assertFalse(lists.sourceFile("easyprivacy").exists())
+            assertFalse(lists.compiledFile("easyprivacy").exists())
+            assertNull(lists.list("easyprivacy")?.updatedAt)
         }
     }
 }
