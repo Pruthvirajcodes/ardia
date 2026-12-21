@@ -75,7 +75,7 @@ internal class PageScriptlets<N : Any>(
 
     fun pageStarted(url: String) {
         generation++
-        committedUrl = url
+        if (!listensForNavigation) committedUrl = url
         if (!listensForNavigation || activeNavigation == null) show(url)
     }
 

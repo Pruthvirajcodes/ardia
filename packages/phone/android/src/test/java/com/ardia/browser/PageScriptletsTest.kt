@@ -258,6 +258,25 @@ class PageScriptletsTest {
     }
 
     @Test
+    fun provisionalPageStartedDoesNotOverwriteCommittedUrlWhenListening() {
+        val page = Page()
+        page.scriptlets.listening(true)
+        val initial = Any()
+        page.scriptlets.navigationStarted(initial, "https://ads.example/article", isSameDocument = false)
+        page.scriptlets.navigationCompleted(initial, "https://ads.example/article", didCommit = true, isSameDocument = false)
+        assertEquals(listOf("scriptlets"), page.registered)
+
+        val exempt = Any()
+        page.scriptlets.navigationStarted(exempt, "https://trusted.example/start", isSameDocument = false)
+        page.scriptlets.pageStarted("https://trusted.example/start")
+        val replacement = Any()
+        page.scriptlets.navigationStarted(replacement, "https://ads.example/download.pdf", isSameDocument = false)
+        page.scriptlets.navigationCompleted(exempt, "https://trusted.example/start", didCommit = false, isSameDocument = false)
+        page.scriptlets.navigationCompleted(replacement, "https://ads.example/download.pdf", didCommit = false, isSameDocument = false)
+        assertEquals(listOf("scriptlets"), page.registered)
+    }
+
+    @Test
     fun sameDocumentNavigationAndRedirectPreparationKeepTrackingTheActiveNavigation() {
         val page = Page()
         page.scriptlets.listening(true)
