@@ -46,7 +46,7 @@ scripts unless noted. Errors fail the check; warnings are printed.
 | `no-pointer-address-map-key` | error | a pointer cast to `usize` used as a map key, directly or through a `let` in the same block: a freed object's address comes back for a new one |
 | `unsafe-clamp-bound` | error | `.clamp(min, a + w - b)` with a computed `min` and no `.max(min)` floor: the bound can round an ulp below `min` and panic |
 | `lock-held-across-self-call` | error | `if let` / `while let` / `match` / `for` on `x.lock()` whose body locks it again, calls `x.method()` or runs a callback taken from it: the guard lives through the body |
-| `ambient-loop-frame-request` | error | a loop that never ends on its own asking for frames itself (a `::Frame` wake arm or a repeating phase calling `request_animation_frame()`, or `Animation::new(..).repeat()` without `with_max_fps`); route it through `primitives::ambient` |
+| `ambient-loop-frame-request` | error | a loop that never ends on its own asking for frames itself (a `::Frame` wake arm or a repeating phase calling `request_animation_frame()`, or `Animation::new(..)…repeat()` / `repeat_synced()` without `with_max_fps` anywhere in the chain); route it through `primitives::ambient::looping` in an `ambient::isolated` view |
 
 Rules from the GPUI agent skills (https://github.com/cnwzhu/gpui-skills), each tagged with its source in its message and `metadata`:
 
@@ -87,11 +87,18 @@ entity or task that owns it. Only an id generator, a cache keyed by its inputs, 
 ### Render reach
 
 `scripts/lint-render-reach.mjs` follows same-crate calls (`f()`, `self.f()`, `Self::f()`, `crate::..::f()`) from every
-`render`, `render_root` and `open_*window*` function, four levels deep by default, skipping listener closures and
-spawned tasks, and fails when a blocking call is reachable. It parses the tree once (`tools/lint-rules/reach-sgconfig.yml`
-runs its three rules in one ast-grep pass). It is a name-based approximation of a call graph: a name
+`render`, `render_root` and `open_*window*` function and every function that takes `&mut App`, `&mut Window` or
+`&mut Context<..>`, four levels deep by default. It follows listener and foreground (`cx.spawn`) closures and skips
+closures handed to `background_spawn`, `background_executor().spawn`, `thread::spawn`, a thread `Builder`,
+`counted::thread_under`, `unblock` or `spawn_blocking`. A call to a name the caller binds as a parameter or `let` is not
+followed. Blocking sites are the `blocking-call` util: file and socket I/O, `sync_all`/`sync_data`, `OpenOptions..open`,
+`Path::new(..).exists()/is_file()/is_dir()`, `try_exists`, keychain calls, channel waits, `block_on`, sleeps and
+`Command::output()/status()`. `scripts/gpui-checks.sh lint` runs it in CI, so it fails the GPUI lint job when a
+blocking call is reachable. It parses the tree once (`tools/lint-rules/reach-sgconfig.yml`
+runs its four rules in one ast-grep pass). It is a name-based approximation of a call graph: a name
 with more than four definitions in the crate isn't followed, and trait dispatch isn't seen. Accepted findings go into
-`tools/lint-rules/reach-allow.txt` as `<file>::<function> <reason>`. dylint was weighed for a MIR call-graph lint and
+`tools/lint-rules/reach-allow.txt` as `<file>::<function> <reason>`; on a full scan an entry that matches nothing fails
+the run, so the list only shrinks. dylint was weighed for a MIR call-graph lint and
 not used: it needs a nightly toolchain next to the pinned 1.100, rebuilds the workspace under that toolchain on every
 run (minutes, not seconds) and tracks rustc internals that change every six weeks.
 
@@ -116,7 +123,7 @@ See [Strict mode](../../scripts/benchmarks/perf/README.md#gpui-strict-mode-debug
 
 ## 4. Scale gate (frames per interaction)
 
-`crates/ardia-ui/tests/scale.rs` opens a real browser window on the headless GPUI platform with a generated session
+`crates/ardia-ui/tests/scale/cases.rs` opens a real browser window on the headless GPUI platform with a generated session
 the size of a heavy profile (4 spaces, 50 tabs, 18 groups, tiles and pinned rows each, two spaces ending on a new tab
 page) and again at 4x, delivers display frames the way the display link does (one 8.3 ms step of the animation clock
 per frame) and counts, per interaction, the frames drawn before the window goes quiet, the time each took and the

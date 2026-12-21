@@ -43,7 +43,7 @@ const runCheck = (script, setup) => {
   }
 };
 
-for (const name of ["build", "intel-build", "sign-package", "appcast-deltas", "intel-sign-package"]) {
+for (const name of ["build", "intel-build", "sign-package", "appcast-deltas", "intel-sign-package", "intel-appcast-deltas"]) {
   test(`${name} passes the clean-tree check with an explicit gpui_ref checked out into gpui/`, () => {
     const result = runCheck(checkFor(name), (workspace) => {
       repo(join(workspace, "gpui"));
@@ -86,8 +86,8 @@ for (const name of ["build", "intel-build"]) {
     repo(tree);
     const target = join(workspace, ".gpui-target");
     const profile = jobs[name].env.METAL_PROFILE;
-    const drop = ["doc/index.html", "incremental/state", "deps/test.d", "build/helper/out/helper.dSYM/file", "test.rcgu.o"];
-    const keep = ["build/ardia/hash/out/ardia.dSYM/file", ".fingerprint/hash/dep-bin-ardia", "deps/libtest.rlib"];
+    const drop = ["ardia", "libardia_app.rlib", "doc/index.html", "incremental/state", "deps/test.d", "build/helper/out/helper.dSYM/file", "test.rcgu.o"];
+    const keep = ["build/ardia-app/hash/out/ardia", "build/ardia-app/hash/out/libardia_app-hash.rlib", "build/ardia/hash/out/ardia.dSYM/file", ".fingerprint/hash/dep-bin-ardia", "deps/libtest.rlib"];
     for (const file of [...drop, ...keep]) {
       const path = join(target, profile, file);
       mkdirSync(join(path, ".."), { recursive: true });
