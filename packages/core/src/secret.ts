@@ -112,11 +112,17 @@ function needsScrub(value: unknown, seen: WeakSet<object>): boolean {
   if (!value || typeof value !== "object" || seen.has(value) || !scrubbable(value)) return false;
   seen.add(value);
   if (value instanceof Map) {
-    for (const [key, item] of value) if (needsScrub(key, seen) || needsScrub(item, seen)) return true;
+    if (Object.getPrototypeOf(value) !== Map.prototype) return true;
+    const iterator = Object.getOwnPropertyDescriptor(value, Symbol.iterator);
+    if (iterator && (!("value" in iterator) || iterator.value !== Map.prototype[Symbol.iterator])) return true;
+    for (const [key, item] of Map.prototype.entries.call(value)) if (needsScrub(key, seen) || needsScrub(item, seen)) return true;
     return false;
   }
   if (value instanceof Set) {
-    for (const item of value) if (needsScrub(item, seen)) return true;
+    if (Object.getPrototypeOf(value) !== Set.prototype) return true;
+    const iterator = Object.getOwnPropertyDescriptor(value, Symbol.iterator);
+    if (iterator && (!("value" in iterator) || iterator.value !== Set.prototype[Symbol.iterator])) return true;
+    for (const item of Set.prototype.values.call(value)) if (needsScrub(item, seen)) return true;
     return false;
   }
   if (Array.isArray(value)) {
@@ -172,7 +178,7 @@ function scrub(value: unknown, where: SecretEscape, copies: WeakMap<object, unkn
   if (value instanceof Map) {
     const out = new Map();
     copies.set(value, out);
-    for (const [key, item] of value) {
+    for (const [key, item] of Map.prototype.entries.call(value)) {
       const keptKey = scrub(key, where, copies);
       const kept = scrub(item, where, copies);
       if (!isSecret(key) && !isSecret(item)) out.set(keptKey, kept);
@@ -182,7 +188,7 @@ function scrub(value: unknown, where: SecretEscape, copies: WeakMap<object, unkn
   if (value instanceof Set) {
     const out = new Set();
     copies.set(value, out);
-    for (const item of value) {
+    for (const item of Set.prototype.values.call(value)) {
       const kept = scrub(item, where, copies);
       if (!isSecret(item)) out.add(kept);
     }

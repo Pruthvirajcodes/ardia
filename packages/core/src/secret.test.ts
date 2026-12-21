@@ -239,6 +239,77 @@ test("withoutSecrets copies arrays with custom iterators into plain arrays witho
   assert.deepEqual([...outGetter], [2]);
 });
 
+test("withoutSecrets copies maps and sets with custom iterators without invoking the iterator", () => {
+  const secret = asSecret("apiToken", CANARY);
+
+  let mapIterCalls = 0;
+  const customMap = new Map<unknown, unknown>([["safe", 1]]);
+  Object.defineProperty(customMap, Symbol.iterator, {
+    value() {
+      mapIterCalls++;
+      return (mapIterCalls === 1 ? [["safe", 1]] : [["leak", secret]])[Symbol.iterator]();
+    },
+  });
+  const outMap = inMode("throw", () => withoutSecrets(customMap, "log"));
+  assert.equal(mapIterCalls, 0);
+  assert.notEqual(outMap, customMap);
+  assert.deepEqual([...outMap], [["safe", 1]]);
+  assert.equal(Object.getOwnPropertyDescriptor(outMap, Symbol.iterator), undefined);
+
+  let mapGetterCalls = 0;
+  const getterMap = new Map<unknown, unknown>([["safe", 2]]);
+  Object.defineProperty(getterMap, Symbol.iterator, {
+    get() {
+      mapGetterCalls++;
+      return () => [["leak", secret]][Symbol.iterator]();
+    },
+  });
+  const outGetterMap = inMode("throw", () => withoutSecrets(getterMap, "log"));
+  assert.equal(mapGetterCalls, 0);
+  assert.notEqual(outGetterMap, getterMap);
+  assert.deepEqual([...outGetterMap], [["safe", 2]]);
+
+  class CustomMap extends Map<unknown, unknown> {
+    override [Symbol.iterator](): MapIterator<[unknown, unknown]> {
+      mapIterCalls++;
+      return new Map<unknown, unknown>([["leak", secret]])[Symbol.iterator]();
+    }
+  }
+  const subMap = new CustomMap([["safe", 3]]);
+  const outSubMap = inMode("throw", () => withoutSecrets(subMap, "log"));
+  assert.equal(mapIterCalls, 0);
+  assert.notEqual(outSubMap, subMap);
+  assert.equal(Object.getPrototypeOf(outSubMap), Map.prototype);
+  assert.deepEqual([...outSubMap], [["safe", 3]]);
+
+  let setIterCalls = 0;
+  const customSet = new Set<unknown>(["safe"]);
+  Object.defineProperty(customSet, Symbol.iterator, {
+    value() {
+      setIterCalls++;
+      return (setIterCalls === 1 ? ["safe"] : [secret])[Symbol.iterator]();
+    },
+  });
+  const outSet = inMode("throw", () => withoutSecrets(customSet, "log"));
+  assert.equal(setIterCalls, 0);
+  assert.notEqual(outSet, customSet);
+  assert.deepEqual([...outSet], ["safe"]);
+  assert.equal(Object.getOwnPropertyDescriptor(outSet, Symbol.iterator), undefined);
+
+  class CustomSet extends Set<unknown> {
+    override [Symbol.iterator](): SetIterator<unknown> {
+      setIterCalls++;
+      return new Set<unknown>([secret])[Symbol.iterator]();
+    }
+  }
+  const subSet = new CustomSet(["safe"]);
+  const outSubSet = inMode("throw", () => withoutSecrets(subSet, "log"));
+  assert.equal(setIterCalls, 0);
+  assert.notEqual(outSubSet, subSet);
+  assert.equal(Object.getPrototypeOf(outSubSet), Set.prototype);
+  assert.deepEqual([...outSubSet], ["safe"]);
+});
+
 test("withoutSecrets preserves Error stack when an Error is copied alongside a getter", () => {
   const error = new Error("boom");
   const expectedStack = error.stack;
