@@ -457,4 +457,94 @@ class ContentBlockerTest {
             assertNull(lists.list("easyprivacy")?.updatedAt)
         }
     }
+
+    @Test
+    fun offlineUpdateNowAfterAFailedUpdateKeepsTheWorkingEngineWhileDisablingAllListsClearsIt() = runBlocking {
+        Fixture(catalog).use { fixture ->
+            fixture.serveSamples()
+            val shouldFail = AtomicBoolean(false)
+            val lists = fixture.lists()
+            val blocker = ContentBlocker(
+                BlockingSettings(fixture.store),
+                lists,
+                fixture.scope,
+                engineBuilder = { sources ->
+                    if (shouldFail.get() && sources.any { it.list.id == "easylist" }) {
+                        throw RuntimeException("broken update")
+                    }
+                    FilterEngine.build(sources)
+                },
+            )
+            blocker.refreshIfDue(fixture.clock.now)
+            assertTrue(blocker.state.value is ContentBlockerState.Ready)
+            assertTrue(blocker.blocks("https://000491b06a.com/x", "https://news.test/", false))
+
+            shouldFail.set(true)
+            fixture.downloader.serve("https://lists.test/easylist.txt", resource("easylist-sample.txt") + "\n||broken-v2.example^\n")
+            blocker.refreshIfDue(fixture.clock.now, force = true)
+            assertTrue(blocker.state.value is ContentBlockerState.Failed)
+            assertEquals(FilterLists.ENGINE_BUILD_ERROR, lists.state.value.buildError)
+            assertFalse(lists.sourceFile("easylist").exists())
+            assertTrue(blocker.blocks("https://000491b06a.com/x", "https://news.test/", false))
+
+            shouldFail.set(false)
+            fixture.downloader.online = false
+            blocker.refreshIfDue(fixture.clock.now, force = true)
+            assertTrue(blocker.state.value is ContentBlockerState.Failed)
+            assertEquals(FilterLists.ENGINE_BUILD_ERROR, lists.state.value.buildError)
+            assertTrue(blocker.blocks("https://000491b06a.com/x", "https://news.test/", false))
+
+            lists.setEnabled("easylist", false).join()
+            lists.setEnabled("easyprivacy", false).join()
+            lists.setEnabled("fanboy-cookiemonster", false).join()
+            blocker.syncEngine()
+            assertTrue(blocker.state.value is ContentBlockerState.Ready)
+            assertFalse(blocker.blocks("https://000491b06a.com/x", "https://news.test/", false))
+            assertTrue(blocker.blocks("https://securepubads.g.doubleclick.net/gpt.js", "https://news.test/", false))
+        }
+    }
+
+    @Test
+    fun aSingleCachedBuildFailureRemainsReportedAcrossAnOfflineRestartUntilListsRecover() = runBlocking {
+        Fixture(catalog).use { fixture ->
+            fixture.serveSamples()
+            ContentBlocker(BlockingSettings(fixture.store), fixture.lists(), fixture.scope).refreshIfDue(fixture.clock.now)
+
+            val failingBlocker = ContentBlocker(
+                BlockingSettings(fixture.store),
+                fixture.lists(),
+                fixture.scope,
+                engineBuilder = { sources ->
+                    if (sources.any { it.list.id == "easylist" }) throw IllegalStateException("bad cached build")
+                    FilterEngine.build(sources)
+                },
+            )
+            failingBlocker.prepare()
+            assertTrue(failingBlocker.state.value is ContentBlockerState.Failed)
+
+            fixture.downloader.online = false
+            val offlineLists = fixture.lists()
+            assertEquals(FilterLists.ENGINE_BUILD_ERROR, offlineLists.state.value.buildError)
+            assertTrue(offlineLists.hasUnrecoveredBuildFailure)
+            val offlineBlocker = ContentBlocker(BlockingSettings(fixture.store), offlineLists, fixture.scope)
+            offlineBlocker.prepare()
+            assertTrue(offlineBlocker.state.value is ContentBlockerState.Failed)
+            assertEquals(FilterLists.ENGINE_BUILD_ERROR, offlineLists.state.value.buildError)
+            assertFalse(offlineBlocker.blocks("https://000491b06a.com/x", "https://news.test/", false))
+
+            fixture.clock.advanceDays(2.0)
+            val afterCooldownLists = fixture.lists()
+            val afterCooldownBlocker = ContentBlocker(BlockingSettings(fixture.store), afterCooldownLists, fixture.scope)
+            afterCooldownBlocker.prepare()
+            assertTrue(afterCooldownBlocker.state.value is ContentBlockerState.Failed)
+            assertEquals(FilterLists.ENGINE_BUILD_ERROR, afterCooldownLists.state.value.buildError)
+
+            fixture.downloader.online = true
+            afterCooldownBlocker.refreshIfDue(fixture.clock.now)
+            assertTrue(afterCooldownBlocker.state.value is ContentBlockerState.Ready)
+            assertNull(afterCooldownLists.state.value.buildError)
+            assertFalse(afterCooldownLists.hasUnrecoveredBuildFailure)
+            assertTrue(afterCooldownBlocker.blocks("https://000491b06a.com/x", "https://news.test/", false))
+        }
+    }
 }

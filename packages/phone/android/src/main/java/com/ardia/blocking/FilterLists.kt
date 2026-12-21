@@ -122,6 +122,7 @@ class CompiledFilters internal constructor(
     val revision: Long,
     internal val ownerHash: String? = null,
     internal val sourceFingerprints: Map<String, SourceFingerprint> = emptyMap(),
+    internal val hasEnabledLists: Boolean = false,
 )
 
 class FilterLists(
@@ -186,7 +187,7 @@ class FilterLists(
         myFilters = store.string(KEY_MINE).orEmpty()
         record = runCatching { blockingJson.decodeFromString(FilterBuildRecord.serializer(), recordFile.readText()) }.getOrNull() ?: FilterBuildRecord()
         lastUpdated = record.lists.values.mapNotNull { it.downloadedAt }.maxOrNull()
-        if (retriesExhausted(clock())) buildError = ENGINE_BUILD_ERROR
+        if (hasUnrecoveredBuildFailure) buildError = ENGINE_BUILD_ERROR
         publish()
     }
 
@@ -209,8 +210,29 @@ class FilterLists(
     }
 
     suspend fun updateNow() = withContext(serial) {
+        val previousRecord = record
+        val previousError = buildError
+        val hadFailures = previousRecord.buildFailures > 0 ||
+            previousRecord.lastBuildFailureAt != null ||
+            previousRecord.failedMyFiltersHash != null ||
+            previousError == ENGINE_BUILD_ERROR
         clearBuildFailures()
-        download(enabledIds(), allowExpensive = true, force = true)
+        val changed = download(enabledIds(), allowExpensive = true, force = true)
+        val enabled = enabledIds()
+        val hasSources = enabled.any { sourceFile(it).isFile } || activeMyFilters().isNotBlank()
+        if (!changed && !hasSources && enabled.isNotEmpty()) {
+            if (hadFailures && record.buildFailures == 0 && record.failedMyFiltersHash == null) {
+                record = record.copy(
+                    buildFailures = previousRecord.buildFailures,
+                    lastBuildFailureAt = previousRecord.lastBuildFailureAt,
+                    failedMyFiltersHash = previousRecord.failedMyFiltersHash,
+                )
+                buildError = previousError
+                saveRecord()
+                publish()
+            }
+            return@withContext
+        }
         rebuildOnSerial()
     }
 
@@ -348,7 +370,7 @@ class FilterLists(
         val ids = enabledIds().filter { sourceFile(it).isFile }
         val mine = activeMyFilters()
         if (ids.isEmpty() && mine.isBlank() && record.buildFailures > 0) {
-            if (retriesExhausted(clock())) buildError = ENGINE_BUILD_ERROR
+            buildError = ENGINE_BUILD_ERROR
             publish()
             return@withContext
         }
@@ -366,7 +388,7 @@ class FilterLists(
     }
 
     internal val hasUnrecoveredBuildFailure: Boolean
-        get() = retriesExhausted(clock()) || (myFilters.isNotBlank() && hash(myFilters) == record.failedMyFiltersHash)
+        get() = record.buildFailures > 0 || (myFilters.isNotBlank() && hash(myFilters) == record.failedMyFiltersHash)
 
     internal suspend fun discardFailedCache(compiled: CompiledFilters) = withContext(serial) {
         if (compiled.revision != revision || mutableCompiled.value?.revision != compiled.revision) return@withContext
@@ -412,7 +434,8 @@ class FilterLists(
         val nextFailures = if (clearListRetries) 0 else record.buildFailures
         val nextLastFailure = if (clearListRetries) null else record.lastBuildFailureAt
         val nextFailedMine = if (clearOwnerFailure) null else record.failedMyFiltersHash
-        val clearError = buildError == ENGINE_BUILD_ERROR && (clearListRetries || clearOwnerFailure)
+        val stillHasFailure = nextFailures > 0 || (myFilters.isNotBlank() && hash(myFilters) == nextFailedMine)
+        val clearError = buildError == ENGINE_BUILD_ERROR && !stillHasFailure
         if (nextFailures == record.buildFailures &&
             nextLastFailure == record.lastBuildFailureAt &&
             nextFailedMine == record.failedMyFiltersHash &&
@@ -489,9 +512,10 @@ class FilterLists(
 
     private suspend fun build() {
         if (isDemo) return
-        val ids = enabledIds().filter { sourceFile(it).isFile }
+        val enabled = enabledIds()
+        val ids = enabled.filter { sourceFile(it).isFile }
         val mine = activeMyFilters()
-        val signature = buildSignature(ids, mine)
+        val signature = buildSignature(ids, mine, enabled.isNotEmpty())
         if (signature == record.signature && (mutableCompiled.value != null || (ids.isEmpty() && mine.isEmpty()))) {
             lastBuildStats = BuildStats(ids.size, 0, 0)
             return
@@ -556,7 +580,13 @@ class FilterLists(
         }
         if (mine != null) sources += EngineSource(mine, null, isOwner = true)
         revision++
-        mutableCompiled.value = CompiledFilters(sources, revision, if (mine != null) ownerHash else null, fingerprints)
+        mutableCompiled.value = CompiledFilters(
+            sources,
+            revision,
+            if (mine != null) ownerHash else null,
+            fingerprints,
+            hasEnabledLists = enabledIds().isNotEmpty(),
+        )
     }
 
     private fun bumpSourceGeneration(id: String): Long {
@@ -748,8 +778,12 @@ class FilterLists(
         return Fetched(text, response.etag, response.lastModified)
     }
 
-    private fun buildSignature(ids: List<String>, mine: String): String {
-        val parts = mutableListOf("format=${CompiledListFile.FORMAT}", "mine=${hash(mine)}")
+    private fun buildSignature(ids: List<String>, mine: String, hasEnabledLists: Boolean): String {
+        val parts = mutableListOf(
+            "format=${CompiledListFile.FORMAT}",
+            "mine=${hash(mine)}",
+            "enabled=$hasEnabledLists",
+        )
         for (id in ids) {
             val file = sourceFile(id)
             parts += "$id:${file.length()}:${file.lastModified()}"
