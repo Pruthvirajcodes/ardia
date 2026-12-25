@@ -486,10 +486,6 @@ fn strip_javascript_scheme(text: &str) -> (&str, bool) {
     }
 }
 
-pub fn without_javascript_scheme(text: &str) -> &str {
-    strip_javascript_scheme(text).0
-}
-
 pub fn fixup_url(raw: &str) -> Option<String> {
     fixup(raw)
         .filter(|url| !is_javascript_url(url))
@@ -681,6 +677,11 @@ pub fn to_engine_url(url: &str) -> String {
 pub fn app_url_origin(url: &str) -> Option<String> {
     let (view_source, host, _) = split_webui(url)?;
     Some(format!("{view_source}{APP_SCHEME}://{host}"))
+}
+
+pub fn site_origin(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then(|| parsed.origin().ascii_serialization())
 }
 
 pub fn host_of(url: &str) -> String {
@@ -1460,7 +1461,7 @@ mod tests {
             assert_eq!(
                 classify_paste(pasted),
                 Some(PasteAction::Search(
-                    without_javascript_scheme(pasted.trim()).trim().into()
+                    strip_javascript_scheme(pasted.trim()).0.trim().into()
                 )),
                 "{pasted}"
             );

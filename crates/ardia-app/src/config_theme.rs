@@ -13,6 +13,8 @@ mod watching;
 
 use watching::{UsedWatcher, Watch};
 
+mod schemas;
+
 pub const MAX_FILE: usize = 1 << 20;
 pub const CONFIG_FILE: &str = "config.json";
 
@@ -104,6 +106,7 @@ struct Shown {
 }
 
 pub struct ConfigTheme {
+    data_dir: Option<PathBuf>,
     config_dir: PathBuf,
     cli_dir: Option<PathBuf>,
     on_change: Box<dyn Fn() + Send + Sync>,
@@ -140,18 +143,15 @@ impl ConfigTheme {
             #[cfg(test)]
             meanwhile: Mutex::new(None),
             problems_hook: Mutex::new(None),
+            data_dir: None,
             width_hook: Mutex::new(None),
             settings_hook: Mutex::new(None),
             folder_hook: Mutex::new(None),
         }
     }
 
-    fn with_linux_cli(mut self, config_home: Option<PathBuf>) -> Self {
-        let root = config_home
-            .filter(|path| path.is_absolute())
-            .map(|home| home.join("ardia"))
-            .unwrap_or_else(|| self.config_dir.clone());
-        self.cli_dir = Some(root.join("config"));
+    fn with_command_line_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.cli_dir = dir;
         self
     }
 
@@ -299,6 +299,12 @@ impl ConfigTheme {
     }
 
     pub fn reconcile(&self) -> bool {
+        let changed = self.read();
+        self.publish_schemas(false);
+        changed
+    }
+
+    fn read(&self) -> bool {
         let mut used = UsedWatcher::default();
         let changed = {
             let _one_at_a_time = self.reconciling.lock();
@@ -315,6 +321,9 @@ impl ConfigTheme {
         let mut problems = Vec::new();
         let mut settings = None;
         let named = self.named(&mut problems, &mut settings);
+        if self.stopped() {
+            return false;
+        }
         if let Some(doc) = &settings {
             problems.extend(self.read_settings(doc));
         }
@@ -479,23 +488,28 @@ pub fn start(coordinator: &Arc<AppCoordinator>, config_dir: PathBuf) {
 }
 
 pub(crate) fn read_at_launch(theme: &ConfigTheme, coordinator: &Weak<AppCoordinator>) {
-    theme.reconcile();
+    theme.read();
     if let Some(c) = coordinator.upgrade() {
         c.post(AppCoordinator::end_launch_config_read);
     }
+    theme.publish_schemas(true);
 }
 
 pub fn wired(coordinator: &Arc<AppCoordinator>, config_dir: PathBuf) -> Arc<ConfigTheme> {
     let signal: Weak<AppCoordinator> = Arc::downgrade(coordinator);
-    let mut theme = ConfigTheme::new(config_dir, move || {
+    let command_line_dir = crate::plugins::folders::command_line_config_dir(
+        &config_dir,
+        coordinator.config.data_dir.as_deref(),
+    )
+    .filter(|_| !coordinator.config.scratch);
+    let theme = ConfigTheme::new(config_dir, move || {
         if let Some(c) = signal.upgrade() {
             c.theme_stale();
             c.signal.emit(HostTopics::PLUGINS);
         }
-    });
-    if ardia_platform::OsKind::current().is_linux() && !coordinator.config.scratch {
-        theme = theme.with_linux_cli(std::env::var_os("ARDIA_CONFIG_HOME").map(PathBuf::from));
-    }
+    })
+    .with_command_line_dir(command_line_dir)
+    .with_data_dir(coordinator.config.data_dir.clone());
     let theme = Arc::new(theme);
     let sizer: Weak<AppCoordinator> = Arc::downgrade(coordinator);
     theme.on_sidebar_width(move |width| {
@@ -608,7 +622,8 @@ mod tests {
         let _isolated = isolated_base_theme();
         let root = tempfile::tempdir().unwrap();
         let cli = root.path().join("config");
-        let theme = ConfigTheme::new(root.path().to_owned(), || {}).with_linux_cli(None);
+        let theme = ConfigTheme::new(root.path().to_owned(), || {})
+            .with_command_line_dir(Some(cli.clone()));
         let primary = root.path().join(CONFIG_FILE);
         std::fs::write(&primary, r#"{"settings":{}}"#).unwrap();
         assert!(!theme.reconcile());

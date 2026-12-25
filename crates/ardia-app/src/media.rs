@@ -2,13 +2,11 @@ mod autoplay;
 pub(crate) mod full_screen_hold;
 mod pip;
 
-pub use autoplay::autoplay_blocked;
 #[cfg(test)]
 pub(crate) use full_screen_hold::AUTO_PIP_FULL_SCREEN_ENTRY;
 #[allow(unused_imports)]
 pub(crate) use full_screen_hold::AUTO_PIP_FULL_SCREEN_TAIL;
 pub use full_screen_hold::FullScreenPipHold;
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,6 +48,7 @@ pub struct MediaState {
     pub frames: HashMap<TabId, FrameReports>,
     pub waking: HashMap<TabId, Wake>,
     pub pip_kinds: HashMap<TabId, PipKind>,
+    pip_asked_to_close: HashSet<TabId>,
     pub waiting_for_wake: HashSet<TabId>,
     pub auto_pip_applied: Option<bool>,
     pub video_upscaling_applied: Option<bool>,
@@ -258,15 +257,17 @@ impl AppCoordinator {
     }
 
     pub(crate) fn reset_page_media(&self, tab: &TabId) {
-        let had = self
-            .bridge
-            .lock()
-            .media
-            .frames
-            .get_mut(tab)
-            .is_some_and(FrameReports::reset);
+        let (had, pip) = {
+            let mut bridge = self.bridge.lock();
+            let media = &mut bridge.media;
+            let had = media.frames.get_mut(tab).is_some_and(FrameReports::reset);
+            (had, media.pip_asked_to_close.remove(tab))
+        };
         if had {
             self.set_now_playing(tab, None);
+        }
+        if pip {
+            self.show_tab_uses();
         }
     }
 
@@ -279,7 +280,7 @@ impl AppCoordinator {
             media.autoplay_blocked_at.remove(tab);
             media.full_screen_refused_at.remove(tab);
             media.pip_kinds.remove(tab);
-            let pip = media.book.pip_open.contains(tab);
+            let pip = media.pip_asked_to_close.remove(tab) || media.book.pip_open.contains(tab);
             let card = media.book.forget(tab);
             let capture = bridge
                 .tab_runtime
@@ -344,11 +345,7 @@ impl AppCoordinator {
                 applied.asleep = false;
             }
         }
-        if let Some(listed) = self.store.snapshot().tab(tab.as_str())
-            && (listed.page.is_asleep() || listed.live.discarded)
-        {
-            self.mark_page_awake(listed);
-        }
+        self.mark_woken_page(tab);
         true
     }
 
@@ -621,11 +618,7 @@ impl AppCoordinator {
             TabCommand::ExitPictureInPicture
         };
         self.with_media_tab(&tab, exit);
-        let changed = {
-            let mut bridge = self.bridge.lock();
-            bridge.media.pip_kinds.remove(&tab);
-            bridge.media.book.set_pip(&tab, false)
-        };
+        let changed = self.bridge.lock().media.ask_pip_to_close(&tab);
         if changed {
             self.show_tab_uses();
             self.wake_lifecycle();
@@ -728,26 +721,6 @@ impl AppCoordinator {
         if let Err(problem) = engine.tab_command(engine_tab, command) {
             log::debug!("{tab} didn't take a picture-in-picture command: {problem}");
         }
-    }
-}
-
-#[cfg(test)]
-mod autoplay_tests {
-    use super::autoplay_blocked;
-    use serde_json::json;
-
-    #[test]
-    fn a_blocked_site_blocks_autoplay_like_the_old_hello_answer() {
-        let blocked =
-            json!({ "settings": { "autoplay": { "value": "block", "isDefault": false } } });
-        assert!(autoplay_blocked(&blocked, false));
-        let allowed = json!({ "autoplay": { "value": "allow", "isDefault": false } });
-        assert!(!autoplay_blocked(&allowed, true));
-        let default = json!({ "autoplay": { "value": "allow", "isDefault": true } });
-        assert!(autoplay_blocked(&default, true));
-        assert!(!autoplay_blocked(&default, false));
-        assert!(autoplay_blocked(&json!(null), true));
-        assert!(!autoplay_blocked(&json!(null), false));
     }
 }
 

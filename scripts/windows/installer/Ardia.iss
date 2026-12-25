@@ -253,16 +253,69 @@ begin
   end;
 end;
 
-procedure ReopenAfterBlock(Block: Integer);
+function ArdiaRuns(Launcher: String; IfUnknown: Boolean): Boolean;
 var
+  Locator, Service, Found: Variant;
+begin
+  Result := IfUnknown;
+  try
+    StringChangeEx(Launcher, '\', '\\', True);
+    StringChangeEx(Launcher, '''', '\''', True);
+    Locator := CreateOleObject('WbemScripting.SWbemLocator');
+    Service := Locator.ConnectServer('.', 'root\CIMV2');
+    Found := Service.ExecQuery('SELECT ProcessId FROM Win32_Process WHERE ExecutablePath = ''' + Launcher + ''' AND NOT CommandLine LIKE ''%Ardia.exe" --type=[a-z]%'' AND NOT CommandLine LIKE ''%Ardia.exe --type=[a-z]%''');
+    Result := Found.Count > 0;
+  except
+    Log('Whether Ardia still runs could not be checked: ' + GetExceptionMessage);
+  end;
+end;
+
+function ArdiaLeftOpen: Boolean;
+var
+  Launcher: String;
+  Waited: Integer;
+begin
+  Result := False;
+  if RelaunchAsked or WizardSilent then Exit;
+  Launcher := ExpandConstant('{app}\Ardia.exe');
+  while AppBlocksUpdate and ArdiaRuns(Launcher, False) do
+  begin
+    if MsgBox('Ardia is open, so setup can''t install this version yet.' + #13#10#13#10 + 'Choose Quit Ardia in Ardia''s menu, then click Retry. Or click Cancel to install nothing.', mbInformation, MB_RETRYCANCEL) <> IDRETRY then
+    begin
+      Log('Ardia stays open, so nothing is installed');
+      Result := True;
+      Exit;
+    end;
+    Waited := 0;
+    while AppBlocksUpdate and (Waited < 10000) do
+    begin
+      Sleep(250);
+      Waited := Waited + 250;
+    end;
+  end;
+end;
+
+procedure ReopenArdia;
+var
+  Launcher: String;
   Code: Integer;
+begin
+  Launcher := ExpandConstant('{app}\Ardia.exe');
+  if GetSystemMetrics($2000) <> 0 then
+    Log('Windows is shutting down, so Ardia stays closed')
+  else if ArdiaRuns(Launcher, True) then
+    Log('Ardia still runs, so it is not opened again')
+  else if Exec(Launcher, '', '', SW_SHOWNORMAL, ewNoWait, Code) then
+    Log('Ardia opens again on the version it had')
+  else
+    Log('The installed Ardia did not reopen: ' + SysErrorMessage(Code));
+end;
+
+procedure ReopenAfterBlock(Block: Integer);
 begin
   if not SaveStringToFile(ExpandConstant('{srcexe}') + '.blocked', IntToStr(Block), False) then
     Log('The reason for the block could not be noted for Ardia');
-  if GetSystemMetrics($2000) <> 0 then
-    Log('Windows is shutting down, so Ardia stays closed')
-  else if not Exec(ExpandConstant('{app}\Ardia.exe'), '', '', SW_SHOWNORMAL, ewNoWait, Code) then
-    Log('The installed Ardia did not reopen: ' + SysErrorMessage(Code));
+  ReopenArdia;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -270,6 +323,11 @@ var
   Waited, Block: Integer;
 begin
   Result := '';
+  if ArdiaLeftOpen then
+  begin
+    Result := 'Ardia is still open, so nothing was installed or changed. Quit Ardia, then run this installer again.';
+    Exit;
+  end;
   Waited := 0;
   while RelaunchAsked and AppBlocksUpdate and (Waited < 30000) do
   begin
@@ -280,6 +338,7 @@ begin
   begin
     Log('Ardia was still running, or another program kept its files from being replaced, for 30 s, so the update stops without changing it');
     Result := 'Ardia is still running, or another program is using its files, so this update was not installed. Quit Ardia and update again.';
+    ReopenArdia;
     Exit;
   end;
   Block := NewFilesBlock;
