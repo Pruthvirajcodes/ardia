@@ -44,13 +44,21 @@ pub fn memory_budget(settings: &Settings, system: &SystemState) -> Option<u64> {
     })
 }
 
+fn is_worker_task(task: &Value) -> bool {
+    matches!(
+        task["type"].as_str(),
+        Some("dedicatedWorker" | "sharedWorker" | "serviceWorker")
+    )
+}
+
 pub fn tab_memory(tasks: &Value, sessions: &HashMap<i64, TabId>) -> TabMemory {
     let rows = tasks
         .get("tasks")
         .and_then(Value::as_array)
         .or_else(|| tasks.as_array());
     let mut process_bytes: HashMap<i64, u64> = HashMap::new();
-    let mut tab_pids: HashMap<TabId, i64> = HashMap::new();
+    let mut primary_pids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut tab_pids: HashMap<TabId, (bool, i64)> = HashMap::new();
     for task in rows.into_iter().flatten() {
         let Some(pid) = task["pid"].as_i64().filter(|pid| *pid > 0) else {
             continue;
@@ -61,15 +69,28 @@ pub fn tab_memory(tasks: &Value, sessions: &HashMap<i64, TabId>) -> TabMemory {
             .map_or(0, |bytes| bytes as u64);
         let most = process_bytes.entry(pid).or_default();
         *most = (*most).max(bytes);
+        if !is_worker_task(task) {
+            primary_pids.insert(pid);
+        }
+    }
+    for task in rows.into_iter().flatten() {
+        let Some(pid) = task["pid"].as_i64().filter(|pid| *pid > 0) else {
+            continue;
+        };
+        let primary = !is_worker_task(task) || primary_pids.contains(&pid);
         for id in task["tabIds"].as_array().into_iter().flatten() {
-            if let Some(tab) = id.as_i64().and_then(|id| sessions.get(&id)) {
-                tab_pids.entry(tab.clone()).or_insert(pid);
+            let Some(tab) = id.as_i64().and_then(|id| sessions.get(&id)) else {
+                continue;
+            };
+            let entry = tab_pids.entry(tab.clone()).or_insert((primary, pid));
+            if primary && !entry.0 {
+                *entry = (primary, pid);
             }
         }
     }
     tab_pids
         .into_iter()
-        .map(|(tab, pid)| {
+        .map(|(tab, (_, pid))| {
             let bytes = process_bytes[&pid];
             (tab, TabProcess { pid, bytes })
         })
@@ -668,6 +689,47 @@ mod tests {
         assert_eq!(
             credited_by_pid[&50] + freed2[&TabId::new("shared-0")].1,
             500 * MIB
+        );
+    }
+
+    #[test]
+    fn tab_memory_prefers_primary_document_pid_over_worker_and_keeps_first_renderer() {
+        let sessions = HashMap::from([
+            (10, TabId::new("tab-oopif")),
+            (11, TabId::new("tab-worker")),
+            (12, TabId::new("tab-ext")),
+        ]);
+        let tasks = serde_json::json!({
+            "tasks": [
+                {"pid": 100, "type": "renderer", "memory": (12 * MIB) as f64, "tabIds": [10]},
+                {"pid": 200, "type": "renderer", "memory": (480 * MIB) as f64, "tabIds": [10]},
+                {"pid": 300, "type": "dedicatedWorker", "memory": (600 * MIB) as f64, "tabIds": [11]},
+                {"pid": 301, "type": "renderer", "memory": (250 * MIB) as f64, "tabIds": [11]},
+                {"pid": 400, "type": "extension", "memory": (90 * MIB) as f64, "tabIds": [12]},
+                {"pid": 401, "type": "renderer", "memory": (12 * MIB) as f64, "tabIds": [12]}
+            ]
+        });
+        let mem = tab_memory(&tasks, &sessions);
+        assert_eq!(
+            mem.get(&TabId::new("tab-oopif")),
+            Some(&TabProcess {
+                pid: 100,
+                bytes: 12 * MIB,
+            })
+        );
+        assert_eq!(
+            mem.get(&TabId::new("tab-worker")),
+            Some(&TabProcess {
+                pid: 301,
+                bytes: 250 * MIB,
+            })
+        );
+        assert_eq!(
+            mem.get(&TabId::new("tab-ext")),
+            Some(&TabProcess {
+                pid: 400,
+                bytes: 90 * MIB,
+            })
         );
     }
 }
