@@ -411,7 +411,7 @@ impl TabUsageCandidate {
     fn new(pid: Option<i64>, primary_kind: bool, cpu: Option<f64>, memory: Option<i64>) -> Self {
         let rank = (u8::from(pid.is_some()) << 2)
             | (u8::from(primary_kind) << 1)
-            | u8::from(memory.is_some());
+            | u8::from(!primary_kind && memory.is_some());
         Self {
             rank,
             metrics: (pid, cpu, memory),
@@ -452,14 +452,10 @@ pub fn usage_by_tab(tasks: &Value, sessions: &HashMap<i64, TabId>) -> TabUsage {
         .or_else(|| tasks.as_array());
     let mut process_memory: HashMap<i64, i64> = HashMap::new();
     let mut process_cpu: HashMap<i64, f64> = HashMap::new();
-    let mut primary_pids: HashSet<i64> = HashSet::new();
     for task in rows.into_iter().flatten() {
         let Some(pid) = task["pid"].as_i64().filter(|p| *p > 0) else {
             continue;
         };
-        if !is_worker_task(task) {
-            primary_pids.insert(pid);
-        }
         if let Some(memory) = parse_task_memory(task) {
             let peak = process_memory.entry(pid).or_default();
             *peak = (*peak).max(memory);
@@ -480,10 +476,7 @@ pub fn usage_by_tab(tasks: &Value, sessions: &HashMap<i64, TabId>) -> TabUsage {
         let memory = pid
             .and_then(|p| process_memory.get(&p).copied())
             .or_else(|| parse_task_memory(task));
-        let primary_kind = match pid {
-            Some(p) => !is_worker_task(task) || primary_pids.contains(&p),
-            None => !is_worker_task(task),
-        };
+        let primary_kind = !is_worker_task(task);
         let candidate = TabUsageCandidate::new(pid, primary_kind, cpu, memory);
         for id in task["tabIds"].as_array().into_iter().flatten() {
             let Some(tab) = id.as_i64().and_then(|n| sessions.get(&n)) else {
@@ -632,6 +625,9 @@ mod tests {
             (8, TabId::new("tab-oopif")),
             (9, TabId::new("tab-ext")),
             (10, TabId::new("tab-neg")),
+            (11, TabId::new("tab-oopif-zero")),
+            (12, TabId::new("tab-shared-a")),
+            (13, TabId::new("tab-shared-b")),
         ]);
         let tasks = json!({
             "tasks": [
@@ -642,7 +638,12 @@ mod tests {
                 {"pid": 60001, "type": "extension", "cpu": 0.2, "memory": 90_000_000.0, "tabIds": [9]},
                 {"pid": 60002, "type": "renderer", "cpu": 0.0, "memory": 12_000_000.0, "tabIds": [9]},
                 {"pid": 0, "type": "renderer", "cpu": -2.0, "memory": 99_000_000.0, "tabIds": [10]},
-                {"pid": 61000, "type": "renderer", "cpu": -1.5, "memory": 0.0, "tabIds": [10]}
+                {"pid": 61000, "type": "renderer", "cpu": -1.5, "memory": 0.0, "tabIds": [10]},
+                {"pid": 48869, "type": "renderer", "cpu": 0.0, "memory": 0.0, "tabIds": [11]},
+                {"pid": 59122, "type": "renderer", "cpu": 15.0, "memory": 380_000_000.0, "tabIds": [11]},
+                {"pid": 70010, "type": "dedicatedWorker", "cpu": 1.0, "memory": 0.0, "tabIds": [12]},
+                {"pid": 70010, "type": "renderer", "cpu": 0.0, "memory": 120_000_000.0, "tabIds": [13]},
+                {"pid": 70020, "type": "renderer", "cpu": 0.5, "memory": 240_000_000.0, "tabIds": [12]}
             ]
         });
         let usage = usage_by_tab(&tasks, &sessions);
@@ -659,5 +660,33 @@ mod tests {
             Some(&(Some(60001), Some(0.2), Some(90_000_000)))
         );
         assert_eq!(usage.get("tab-neg"), Some(&(Some(61000), None, None)));
+        assert_eq!(
+            usage.get("tab-oopif-zero"),
+            Some(&(Some(48869), Some(0.0), None))
+        );
+        assert_eq!(
+            usage.get("tab-shared-a"),
+            Some(&(Some(70020), Some(0.5), Some(240_000_000)))
+        );
+        assert_eq!(
+            usage.get("tab-shared-b"),
+            Some(&(Some(70010), Some(1.0), Some(120_000_000)))
+        );
+        let shared_reversed = json!({
+            "tasks": [
+                {"pid": 70020, "type": "renderer", "cpu": 0.5, "memory": 240_000_000.0, "tabIds": [12]},
+                {"pid": 70010, "type": "renderer", "cpu": 0.0, "memory": 120_000_000.0, "tabIds": [13]},
+                {"pid": 70010, "type": "dedicatedWorker", "cpu": 1.0, "memory": 0.0, "tabIds": [12]}
+            ]
+        });
+        let reversed = usage_by_tab(&shared_reversed, &sessions);
+        assert_eq!(
+            reversed.get("tab-shared-a"),
+            Some(&(Some(70020), Some(0.5), Some(240_000_000)))
+        );
+        assert_eq!(
+            reversed.get("tab-shared-b"),
+            Some(&(Some(70010), Some(1.0), Some(120_000_000)))
+        );
     }
 }

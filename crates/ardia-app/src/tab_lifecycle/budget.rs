@@ -57,7 +57,6 @@ pub fn tab_memory(tasks: &Value, sessions: &HashMap<i64, TabId>) -> TabMemory {
         .and_then(Value::as_array)
         .or_else(|| tasks.as_array());
     let mut process_bytes: HashMap<i64, u64> = HashMap::new();
-    let mut primary_pids: std::collections::HashSet<i64> = std::collections::HashSet::new();
     let mut tab_pids: HashMap<TabId, (bool, i64)> = HashMap::new();
     for task in rows.into_iter().flatten() {
         let Some(pid) = task["pid"].as_i64().filter(|pid| *pid > 0) else {
@@ -69,15 +68,12 @@ pub fn tab_memory(tasks: &Value, sessions: &HashMap<i64, TabId>) -> TabMemory {
             .map_or(0, |bytes| bytes as u64);
         let most = process_bytes.entry(pid).or_default();
         *most = (*most).max(bytes);
-        if !is_worker_task(task) {
-            primary_pids.insert(pid);
-        }
     }
     for task in rows.into_iter().flatten() {
         let Some(pid) = task["pid"].as_i64().filter(|pid| *pid > 0) else {
             continue;
         };
-        let primary = !is_worker_task(task) || primary_pids.contains(&pid);
+        let primary = !is_worker_task(task);
         for id in task["tabIds"].as_array().into_iter().flatten() {
             let Some(tab) = id.as_i64().and_then(|id| sessions.get(&id)) else {
                 continue;
@@ -698,6 +694,8 @@ mod tests {
             (10, TabId::new("tab-oopif")),
             (11, TabId::new("tab-worker")),
             (12, TabId::new("tab-ext")),
+            (13, TabId::new("tab-shared-a")),
+            (14, TabId::new("tab-shared-b")),
         ]);
         let tasks = serde_json::json!({
             "tasks": [
@@ -706,7 +704,10 @@ mod tests {
                 {"pid": 300, "type": "dedicatedWorker", "memory": (600 * MIB) as f64, "tabIds": [11]},
                 {"pid": 301, "type": "renderer", "memory": (250 * MIB) as f64, "tabIds": [11]},
                 {"pid": 400, "type": "extension", "memory": (90 * MIB) as f64, "tabIds": [12]},
-                {"pid": 401, "type": "renderer", "memory": (12 * MIB) as f64, "tabIds": [12]}
+                {"pid": 401, "type": "renderer", "memory": (12 * MIB) as f64, "tabIds": [12]},
+                {"pid": 500, "type": "dedicatedWorker", "memory": 0.0, "tabIds": [13]},
+                {"pid": 500, "type": "renderer", "memory": (120 * MIB) as f64, "tabIds": [14]},
+                {"pid": 501, "type": "renderer", "memory": (240 * MIB) as f64, "tabIds": [13]}
             ]
         });
         let mem = tab_memory(&tasks, &sessions);
@@ -729,6 +730,42 @@ mod tests {
             Some(&TabProcess {
                 pid: 400,
                 bytes: 90 * MIB,
+            })
+        );
+        assert_eq!(
+            mem.get(&TabId::new("tab-shared-a")),
+            Some(&TabProcess {
+                pid: 501,
+                bytes: 240 * MIB,
+            })
+        );
+        assert_eq!(
+            mem.get(&TabId::new("tab-shared-b")),
+            Some(&TabProcess {
+                pid: 500,
+                bytes: 120 * MIB,
+            })
+        );
+        let shared_reversed = serde_json::json!({
+            "tasks": [
+                {"pid": 501, "type": "renderer", "memory": (240 * MIB) as f64, "tabIds": [13]},
+                {"pid": 500, "type": "renderer", "memory": (120 * MIB) as f64, "tabIds": [14]},
+                {"pid": 500, "type": "dedicatedWorker", "memory": 0.0, "tabIds": [13]}
+            ]
+        });
+        let reversed = tab_memory(&shared_reversed, &sessions);
+        assert_eq!(
+            reversed.get(&TabId::new("tab-shared-a")),
+            Some(&TabProcess {
+                pid: 501,
+                bytes: 240 * MIB,
+            })
+        );
+        assert_eq!(
+            reversed.get(&TabId::new("tab-shared-b")),
+            Some(&TabProcess {
+                pid: 500,
+                bytes: 120 * MIB,
             })
         );
     }
