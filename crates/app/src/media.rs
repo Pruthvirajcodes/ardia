@@ -6,9 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use engine::{
-    BrowserEngine, EngineEvent, EngineTabId, PageMessage, PipKind, TabCommand, TabInfo,
-};
+use engine::{BrowserEngine, EngineEvent, EngineTabId, PageMessage, PipKind, TabCommand, TabInfo};
 use state::actions::{Action, PageUpdate};
 use state::model::PageKind;
 use state::tabs::Tab;

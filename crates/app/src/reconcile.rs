@@ -2661,8 +2661,8 @@ impl AppCoordinator {
             let discarded = open.map(|info| info.discarded).or(page_update.discarded);
             let applied = page.applied.get_or_insert_default();
             if fresh {
-                *applied =
-                    Applied::for_fresh_page(state.settings.page_zoom(), discarded.unwrap_or(false));
+                let asleep = discarded.unwrap_or(!replaced && applied.asleep);
+                *applied = Applied::for_fresh_page(state.settings.page_zoom(), asleep);
             }
             let confirmed_open = open.is_some_and(|info| info.tab_id > 0);
             if confirmed_open
@@ -2678,7 +2678,7 @@ impl AppCoordinator {
             if fresh {
                 if discarded == Some(true) {
                     bridge.media.waiting_for_wake.insert(tab.clone());
-                } else {
+                } else if discarded == Some(false) || replaced {
                     bridge.media.waiting_for_wake.remove(tab);
                 }
             }
@@ -10184,7 +10184,7 @@ mod tests {
         let engine = world.app.engine().unwrap();
         for capturing in [true, false] {
             world.engine.simulate_capture(page, capturing).unwrap();
-            world.app.apply_tab_settings(&state, &engine);
+            world.app.apply_tab_settings(&state, &engine, false);
             assert_eq!(engine.tab_info(page).unwrap().discarded, !capturing);
             let bridge = world.app.bridge.lock();
             assert_eq!(bridge.runtime(tab).asleep(), !capturing);
@@ -10205,7 +10205,7 @@ mod tests {
         };
         let engine = world.app.engine().unwrap();
         assert!(engine.discard(page).unwrap());
-        world.app.apply_tab_settings(&state, &engine);
+        world.app.apply_tab_settings(&state, &engine, false);
         assert!(world.app.bridge.lock().runtime(tab).asleep());
         assert!(world.app.bridge.lock().media.waiting_for_wake.contains(tab));
         world
@@ -10216,11 +10216,11 @@ mod tests {
             .get_mut(&window)
             .unwrap()
             .push(tab.clone());
-        world.app.apply_tab_settings(&state, &engine);
+        world.app.apply_tab_settings(&state, &engine, false);
         assert!(world.app.bridge.lock().runtime(tab).asleep());
         world
             .app
-            .apply_tab_settings(&world.app.store().snapshot(), &engine);
+            .apply_tab_settings(&world.app.store().snapshot(), &engine, false);
         assert!(world.app.bridge.lock().runtime(tab).asleep());
     }
 
@@ -10250,6 +10250,28 @@ mod tests {
             assert_eq!(bridge.runtime(tab).asleep(), discarded);
             assert_eq!(bridge.media.waiting_for_wake.contains(tab), discarded);
         }
+    }
+
+    #[test]
+    fn a_fresh_bind_without_native_info_keeps_existing_sleep_state() {
+        let world = World::new(1);
+        let tab = &world.hidden[0];
+        let window = world.app.store().snapshot().tabs[tab].window_id.clone();
+        let page = world.engine_tab(tab);
+        assert!(world.engine.discard(page).unwrap());
+        world.pump();
+        assert!(world.app.bridge.lock().runtime(tab).asleep());
+        assert!(world.app.bridge.lock().media.waiting_for_wake.contains(tab));
+        {
+            let mut bridge = world.app.bridge.lock();
+            bridge.tabs.remove_left(tab);
+            bridge.tab_bindings.remove(tab);
+        }
+        let missing = engine::EngineTabId::from_raw(999_999).unwrap();
+        world.app.bind_tab_in(tab, missing, &window, None);
+        let bridge = world.app.bridge.lock();
+        assert!(bridge.runtime(tab).asleep());
+        assert!(bridge.media.waiting_for_wake.contains(tab));
     }
 
     #[test]
