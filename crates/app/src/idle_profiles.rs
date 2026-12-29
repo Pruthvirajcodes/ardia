@@ -803,6 +803,27 @@ impl AppCoordinator {
         }
     }
 
+    fn no_profile_tabs_in_tracked_windows(
+        &self,
+        profile: EngineProfileId,
+        engine: &dyn engine::BrowserEngine,
+    ) -> bool {
+        let windows: HashSet<_> = {
+            let bridge = self.bridge.lock();
+            bridge
+                .windows
+                .iter()
+                .map(|(_, id)| *id)
+                .chain(bridge.closing_windows.keys())
+                .collect()
+        };
+        windows.into_iter().all(|window| {
+            engine
+                .tabs_for_profile(window, profile)
+                .is_ok_and(|tabs| tabs.is_empty())
+        })
+    }
+
     fn can_release_unused_profile(
         &self,
         profile: EngineProfileId,
@@ -811,15 +832,7 @@ impl AppCoordinator {
         match engine.sleep_idle_profile(profile, &[]) {
             Ok(held_by) => held_by.is_none(),
             Err(EngineError::Unsupported(_)) => {
-                let windows: Vec<_> = {
-                    let bridge = self.bridge.lock();
-                    bridge.windows.iter().map(|(_, id)| *id).collect()
-                };
-                windows.into_iter().all(|window| {
-                    engine
-                        .tabs_for_profile(window, profile)
-                        .is_ok_and(|tabs| tabs.is_empty())
-                })
+                self.no_profile_tabs_in_tracked_windows(profile, engine)
             }
             Err(problem) => problem.is_gone(),
         }
@@ -882,7 +895,7 @@ impl AppCoordinator {
         self.release_hidden_of_profile(engine_profile);
         let answer = engine.unload_idle_profile(engine_profile);
         let closed = match &answer {
-            Ok(status) => status != "busy",
+            Ok(status) => matches!(status.as_str(), "released" | "pending"),
             Err(problem) => problem.is_gone(),
         };
         if closed {
@@ -1685,6 +1698,53 @@ mod tests {
             assert_eq!(h.ep(&work), None);
             assert!(!h.alive(profile));
         }
+    }
+
+    #[test]
+    fn a_closing_window_with_a_live_tab_still_blocks_fallback_profile_release() {
+        let h = Harness::new(1);
+        let work = h.create_profile("Work");
+        let tab = &h.world.hidden[0];
+        h.move_tab(tab, &work);
+        let profile = h.ep(&work).unwrap();
+        let page = h.et(tab).unwrap();
+        let engine_window = *h.app().bridge.lock().windows.by_left(&h.window).unwrap();
+
+        h.app().unbind_tab(tab);
+        {
+            let mut bridge = h.app().bridge.lock();
+            bridge.windows.remove_left(&h.window);
+            bridge
+                .closing_windows
+                .insert(engine_window, crate::counted::token());
+        }
+
+        assert!(
+            !h.app()
+                .no_profile_tabs_in_tracked_windows(profile, h.world.engine.as_ref()),
+            "closing window still holding a live tab must keep the profile from releasing"
+        );
+
+        h.world.engine.close_now(page).unwrap();
+        assert!(
+            h.app()
+                .no_profile_tabs_in_tracked_windows(profile, h.world.engine.as_ref()),
+            "closing window with no remaining tabs for the profile allows release"
+        );
+
+        h.world.engine.close_window(engine_window).unwrap();
+        assert!(
+            !h.app()
+                .no_profile_tabs_in_tracked_windows(profile, h.world.engine.as_ref()),
+            "unconfirmed closing window whose tabs can no longer be queried keeps the guard"
+        );
+
+        h.app().bridge.lock().closing_windows.remove(&engine_window);
+        assert!(
+            h.app()
+                .no_profile_tabs_in_tracked_windows(profile, h.world.engine.as_ref()),
+            "confirmed window close clears the guard"
+        );
     }
 
     #[test]
