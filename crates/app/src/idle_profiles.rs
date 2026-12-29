@@ -793,12 +793,8 @@ impl AppCoordinator {
                     crate::reconcile::canonical_profile_folder(state, profile) == folder
                 });
             if all_released || deleted {
-                self.bridge
-                    .lock()
-                    .lifecycle
-                    .profiles
-                    .had_pages
-                    .remove(&folder);
+                let profiles = &mut self.bridge.lock().lifecycle.profiles;
+                profiles.had_pages.remove(&folder);
             }
         }
     }
@@ -808,19 +804,14 @@ impl AppCoordinator {
         profile: EngineProfileId,
         engine: &dyn engine::BrowserEngine,
     ) -> bool {
-        let windows: HashSet<_> = {
-            let bridge = self.bridge.lock();
-            bridge
-                .windows
-                .iter()
-                .map(|(_, id)| *id)
-                .chain(bridge.closing_windows.keys())
-                .collect()
-        };
-        windows.into_iter().all(|window| {
+        let bridge = self.bridge.lock();
+        let mut windows: HashSet<_> = bridge.windows.iter().map(|(_, id)| *id).collect();
+        windows.extend(bridge.closing_windows.keys());
+        drop(bridge);
+        windows.into_iter().all(|w| {
             engine
-                .tabs_for_profile(window, profile)
-                .is_ok_and(|tabs| tabs.is_empty())
+                .tabs_for_profile(w, profile)
+                .is_ok_and(|t| t.is_empty())
         })
     }
 
@@ -873,12 +864,8 @@ impl AppCoordinator {
             return self.sweep_later(folder, engine_profile);
         }
         if self.close_orphaned_engine_profile(engine_profile, engine) {
-            self.bridge
-                .lock()
-                .lifecycle
-                .profiles
-                .had_pages
-                .remove(folder);
+            let profiles = &mut self.bridge.lock().lifecycle.profiles;
+            profiles.had_pages.remove(folder);
         } else {
             self.leave_to_idle_sweep(folder.to_owned(), engine_profile);
         }
