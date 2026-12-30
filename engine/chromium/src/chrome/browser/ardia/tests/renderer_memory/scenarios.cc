@@ -1,6 +1,7 @@
 #include "fake_chromium.h"
 
 #include <cstdio>
+#include <latch>
 #include <utility>
 
 #include "ardia/core/renderer/ac_render_thread_observer.h"
@@ -98,6 +99,44 @@ void RepeatedRequestsShareOneWorkerTask() {
   fake::calls.clear();
 }
 
+void RequestsDuringReclamation() {
+  ardiacore::ACRenderThreadObserver observer;
+  for (bool foreground : {false, true}) {
+    for (bool request : {false, true}) {
+      std::latch started(1);
+      std::latch resume(1);
+      fake::during_reclaim = [&] {
+        started.count_down();
+        resume.wait();
+      };
+      observer.ReleaseFreeDiscardableMemory();
+      fake::calls.clear();
+      std::thread worker(TakeTask());
+      started.wait();
+      if (foreground) {
+        ardiacore::ACRenderThreadObserver::CancelPendingTrim();
+      }
+      if (request) {
+        observer.ReleaseFreeDiscardableMemory();
+      }
+      resume.count_down();
+      worker.join();
+      const bool new_generation = foreground && request;
+      assert(fake::tasks.size() == (new_generation ? 1u : 0u));
+#if PA_BUILDFLAG(USE_PARTITION_ALLOC)
+      assert((fake::calls.back() == "malloc") == !foreground);
+#endif
+      if (new_generation) {
+        fake::calls.erase(fake::calls.begin());
+      } else {
+        fake::calls.clear();
+        observer.ReleaseFreeDiscardableMemory();
+      }
+      RunWorker(false);
+    }
+  }
+}
+
 void ForegroundCancelsQueuedWorkerAndAllowsNextGeneration() {
   ardiacore::ACRenderThreadObserver observer;
   observer.ReleaseFreeDiscardableMemory();
@@ -139,6 +178,7 @@ int main() {
   OnlyIdleRenderersAreAsked();
   base::DiscardableMemoryAllocator::available = false;
   RepeatedRequestsShareOneWorkerTask();
+  RequestsDuringReclamation();
   ForegroundCancelsQueuedWorkerAndAllowsNextGeneration();
   std::puts("renderer memory scenarios passed");
 }

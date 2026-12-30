@@ -17,6 +17,10 @@ BROWSER = TESTS.parent / "ac_memory_mac.cc"
 
 @unittest.skipUnless(shutil.which("clang++"), "clang++ is required")
 class RendererMemoryTests(unittest.TestCase):
+    def test_showing_a_frame_cancels_renderer_reclamation(self):
+        client = OBSERVER.with_name("ac_content_renderer_client.cc").read_text()
+        self.assertRegex(client, r"void WasShown\(\) override\s*\{\s*ACRenderThreadObserver::CancelPendingTrim\(\);")
+
     def test_only_idle_renderers_reclaim_memory_on_a_worker(self):
         for enabled in (True, False):
             with self.subTest(partition_alloc=enabled), tempfile.TemporaryDirectory(prefix="ardia-renderer-trim-") as scratch:

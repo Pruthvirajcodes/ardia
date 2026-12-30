@@ -24,6 +24,7 @@ namespace fake {
 inline const auto main_thread = std::this_thread::get_id();
 inline std::vector<std::string> calls;
 inline bool accept_tasks = true;
+inline base::OnceClosure during_reclaim;
 inline std::vector<base::OnceClosure> tasks;
 
 inline void RecordMain(const char* operation) {
@@ -34,6 +35,9 @@ inline void RecordMain(const char* operation) {
 inline void RecordWorker(const char* operation) {
   assert(std::this_thread::get_id() != main_thread);
   calls.emplace_back(operation);
+  if (auto pause = std::exchange(during_reclaim, {})) {
+    pause();
+  }
 }
 }
 
