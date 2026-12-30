@@ -145,45 +145,53 @@ fn group_of(mac: &Mac) -> Arc<state::groups::TabGroup> {
 }
 
 fn drag_header(mac: &Mac, pinned: bool, parent: Option<GroupId>) {
-    let _ = mac.app.dispatch_action(Action::MoveGroup {
-        group: mac.group.clone(),
-        before: None,
-        pinned,
-        parent,
-    });
+    mac.app
+        .dispatch_action(Action::MoveGroup {
+            group: mac.group.clone(),
+            before: None,
+            pinned,
+            parent,
+        })
+        .unwrap();
 }
 
 fn another_pinned_folder(mac: &Mac) -> GroupId {
-    let tab = state::TabId::from(mac.app.store.ids().next("t"));
-    let window = group_of(mac).window_id.clone();
-    let mut next = (*mac.app.store.snapshot()).clone();
-    let mut link = state::tabs::Tab::new(
-        tab.clone(),
-        window.clone(),
-        ProfileId::new("default"),
-        "https://other.example/",
-        1,
-    );
-    link.pinned_url = Some("https://other.example/".into());
-    Arc::make_mut(&mut next.tabs).insert(tab.clone(), Arc::new(link));
-    Arc::make_mut(Arc::make_mut(&mut next.windows).get_mut(&window).unwrap())
-        .tab_ids
-        .push(tab.clone());
-    let id = GroupId::from(mac.app.store.ids().next("g"));
-    let mut other =
-        state::groups::TabGroup::new(id.clone(), window, ProfileId::new("default"), vec![tab], 1);
-    other.pinned = true;
-    Arc::make_mut(&mut next.groups).insert(id.clone(), Arc::new(other));
-    mac.app.store.replace(next);
+    let store = &mac.app.store;
+    let window = &group_of(mac).window_id;
+    let (next, id) = with_shared_group(&store.snapshot(), window, "Other", store.ids(), 1).unwrap();
+    store.replace(next);
     id
+}
+
+#[test]
+fn reordering_a_shared_folder_within_pinned_does_not_ask() {
+    let _scope = crate::control_scope::ControlScope::isolated();
+    script(false);
+    let (mac, _) = mac("guard-reorder", false);
+    mac.pump_until(Mac::bound);
+    let other = another_pinned_folder(&mac);
+    let window = &group_of(&mac).window_id;
+    let order = || mac.app.store.snapshot().windows[window].tab_ids.clone();
+    let before = order();
+    drag_header(&mac, true, None);
+    mac.pump();
+    assert_eq!(asked(), 0);
+    assert!(mac.bound());
+    assert_ne!(order(), before);
+    assert_eq!(
+        order()[0],
+        mac.app.store.snapshot().groups[&other].tab_ids[0]
+    );
+    mac.app.begin_shutdown();
 }
 
 #[test]
 fn dragging_a_shared_folder_out_of_pinned_asks_and_cancel_keeps_it_shared() {
     for into_folder in [false, true] {
+        let _scope = crate::control_scope::ControlScope::isolated();
         script(false);
         let (mac, _) = mac(&format!("guard-drag-{into_folder}"), false);
-        mac.pump_until(|mac| mac.bound());
+        mac.pump_until(Mac::bound);
         let parent = into_folder.then(|| another_pinned_folder(&mac));
         drag_header(&mac, into_folder, parent.clone());
         mac.pump();
@@ -200,9 +208,12 @@ fn dragging_a_shared_folder_out_of_pinned_asks_and_cancel_keeps_it_shared() {
         assert!(mac.bound(), "Cancel unbound it");
 
         script(true);
-        drag_header(&mac, into_folder, parent);
+        drag_header(&mac, into_folder, parent.clone());
         mac.pump_until(|mac| !mac.bound());
         assert_eq!(asked(), 1);
+        let moved = group_of(&mac);
+        assert_eq!(moved.pinned, into_folder);
+        assert_eq!(moved.parent_id, parent);
         mac.app.begin_shutdown();
     }
 }
