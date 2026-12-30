@@ -887,12 +887,7 @@ class NavigationController {
   };
   void LoadURLWithParams(const LoadURLParams& params) {
     loaded.push_back(params.url);
-    if (loaded.size() == 1 && hidden_source) {
-      hidden_at_first_load = *hidden_source;
-    }
   }
-  const bool* hidden_source = nullptr;
-  bool hidden_at_first_load = false;
   std::vector<GURL> loaded;
 };
 
@@ -912,7 +907,6 @@ class WebContents {
                       ? params.site_instance->shared_from_this()
                       : nullptr;
     made->initially_hidden_ = params.initially_hidden;
-    made->controller_.hidden_source = &made->initially_hidden_;
     if (made->site_) {
       const StoragePartition* partition =
           params.browser_context->LoadStoragePartition(

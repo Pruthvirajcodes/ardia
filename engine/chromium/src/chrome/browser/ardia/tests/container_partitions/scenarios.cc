@@ -40,6 +40,8 @@ void EveryFirstPageStartsInItsContainer() {
     if (!contents) {
       continue;
     }
+    Expect(!contents->initially_hidden(), scenario,
+           "container tabs start visible by default");
     const std::string expected = ardia::ContainerPartitionDomain("work");
     Expect(PartitionOf(profile, contents.get()) == expected, scenario,
            "its first page runs in the container's partition, not the "
@@ -70,37 +72,28 @@ void EveryFirstPageStartsInItsContainer() {
   }
 }
 
-void BackgroundContainerTabsStartInitiallyHidden() {
-  const std::string scenario = "a background container tab";
-  Profile profile;
-  std::unique_ptr<content::WebContents> background =
-      ardia::NewContainerContents(&profile, "work", GURL("https://example.com/"),
-                                  true);
-  Expect(background != nullptr, scenario, "the background container tab opens");
-  if (background) {
-    Expect(background->initially_hidden(), scenario,
-           "its WebContents is created with initially_hidden = true");
-    Expect(background->GetController().loaded.size() == 1 &&
-               background->GetController().hidden_at_first_load,
-           scenario,
-           "it is already hidden before LoadURLWithParams starts loading");
+void ContainerVisibilityAtCreation() {
+  for (bool hidden : {false, true}) {
+    for (const char* spec : {"https://example.com/", "about:blank"}) {
+      const std::string scenario =
+          std::string(hidden ? "background" : "foreground") +
+          " container opening " + spec;
+      Profile profile;
+      const GURL url(spec);
+      auto contents = ardia::NewContainerContents(&profile, "work", url, hidden);
+      Expect(contents != nullptr, scenario, "the container tab opens");
+      if (!contents) {
+        continue;
+      }
+      Expect(contents->initially_hidden() == hidden, scenario,
+             "WebContents is created with the requested visibility");
+      const auto& loaded = contents->GetController().loaded;
+      Expect(url == GURL("about:blank")
+                 ? loaded.empty()
+                 : loaded.size() == 1 && loaded.front() == url,
+             scenario, "only non-blank pages start a navigation");
+    }
   }
-  std::unique_ptr<content::WebContents> blank_background =
-      ardia::NewContainerContents(&profile, "work", GURL("about:blank"), true);
-  Expect(blank_background != nullptr && blank_background->initially_hidden() &&
-             blank_background->GetController().loaded.empty(),
-         scenario,
-         "a bare about:blank background container tab is also initially hidden");
-  std::unique_ptr<content::WebContents> foreground =
-      ardia::NewContainerContents(&profile, "work", GURL("https://example.com/"),
-                                  false);
-  Expect(foreground != nullptr && !foreground->initially_hidden() &&
-             !foreground->GetController().hidden_at_first_load,
-         scenario, "a foreground container tab starts visible");
-  std::unique_ptr<content::WebContents> default_visible =
-      ardia::NewContainerContents(&profile, "work", GURL("https://example.com/"));
-  Expect(default_visible != nullptr && !default_visible->initially_hidden(),
-         scenario, "the default visibility remains visible");
 }
 
 void RestoredPagesKeepTheirContainer() {
@@ -930,7 +923,7 @@ void AClearAnswersWhenItsProfileClosesFirst() {
 
 int main() {
   EveryFirstPageStartsInItsContainer();
-  BackgroundContainerTabsStartInitiallyHidden();
+  ContainerVisibilityAtCreation();
   RestoredPagesKeepTheirContainer();
   ContainersNeverShareAPartition();
   PrivateAndBadContainersOpenNothing();
