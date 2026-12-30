@@ -37,6 +37,7 @@ class ScriptedPacer final : public hand_off::Pacer {
   int sleeps = 0;
   int polls = 0;
   int interrupted_polls = 0;
+  int poll_error = 0;
   Strings events;
   std::function<void()> on_sleep;
   std::function<void()> on_poll;
@@ -59,6 +60,10 @@ class ScriptedPacer final : public hand_off::Pacer {
       return -1;
     }
     if (on_poll) on_poll();
+    if (poll_error) {
+      errno = poll_error;
+      return -1;
+    }
     const int ready = poll(fds, count, 0);
     if (ready == 0) now += milliseconds;
     return ready;
@@ -848,103 +853,92 @@ void Fragments(const std::string& directory, int64_t step, bool in_time) {
 void SecondLinkDeadline(const std::string& directory) {
   const Strings urls = {"https://a/", "https://b/"};
 
-  Running late(directory + "/late", Mine());
-  late.server.answer = BeforeBatches;
-  late.pacer.on_poll = [&] {
-    late.server.Pump();
-    if (late.server.lines.size() == 2 && late.pacer.now == kStart) {
-      late.pacer.now += hand_off::kWaitMilliseconds;
+  for (int offset : {-1, 0, 1}) {
+    Running running(directory + "/" + std::to_string(offset), Mine());
+    running.server.answer = BeforeBatches;
+    running.pacer.on_poll = [&] {
+      running.server.Pump();
+      if (running.server.lines.size() == 2) running.pacer.now = kStart + hand_off::kWaitMilliseconds + offset;
+    };
+    const hand_off::Outcome outcome = running.HandOff(urls);
+    running.server.answer = nullptr;
+    running.server.Pump();
+    Strings expected = {hand_off::OpenUrlsRequest(1, urls), hand_off::OpenUrlRequest(2, urls[0])};
+    if (offset < 0) expected.push_back(hand_off::OpenUrlRequest(3, urls[1]));
+    assert(running.server.lines == expected);
+    const std::string prefix = "Ardia hand-off: Another Ardia (pid " + std::to_string(getpid()) +
+                               ") is running with " + running.directory;
+    if (offset < 0) {
+      assert(outcome.verdict == hand_off::Verdict::kHandedOff);
+      assert(outcome.err.empty());
+      assert(outcome.out == prefix + ", so it accepted the 2 links.");
+    } else {
+      assert(outcome.verdict == hand_off::Verdict::kFailed);
+      assert(outcome.err == prefix + ", but it accepted only 1 of 2 links, because it didn't take the links "
+                                     "within 15 seconds.");
     }
-  };
-  const hand_off::Outcome timed_out = late.HandOff(urls);
-  late.server.answer = nullptr;
-  late.server.Pump();
-  assert(timed_out.verdict == hand_off::Verdict::kFailed);
-  assert((late.server.lines == Strings{hand_off::OpenUrlsRequest(1, urls), hand_off::OpenUrlRequest(2, urls[0])}));
-  assert(timed_out.err == "Ardia hand-off: Another Ardia (pid " + std::to_string(getpid()) + ") is running with " +
-                              directory +
-                              "/late, but it accepted only 1 of 2 links, because it didn't take the links within 15 seconds.");
+  }
+}
 
-  Running on_time(directory + "/on-time", Mine());
-  on_time.server.answer = BeforeBatches;
-  on_time.pacer.on_poll = [&] {
-    on_time.server.Pump();
-    if (on_time.server.lines.size() == 2 && on_time.pacer.now == kStart) {
-      on_time.pacer.now += hand_off::kWaitMilliseconds - 1;
-    }
-  };
-  const hand_off::Outcome opened = on_time.HandOff(urls);
-  assert(opened.verdict == hand_off::Verdict::kHandedOff);
-  assert(opened.err.empty());
-  assert(opened.out == "Ardia hand-off: Another Ardia (pid " + std::to_string(getpid()) + ") is running with " +
-                           directory + "/on-time, so it accepted the 2 links.");
-  assert((on_time.server.lines == Strings{hand_off::OpenUrlsRequest(1, urls), hand_off::OpenUrlRequest(2, urls[0]),
-                                          hand_off::OpenUrlRequest(3, urls[1])}));
+enum class BlockedWrite { kUnsent, kPartial, kPollError };
 
+void ResumedWrite(BlockedWrite state) {
   int pair[2] = {-1, -1};
   assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0);
   hand_off::Descriptor client(pair[0]);
   hand_off::Descriptor peer(pair[1]);
   const int small_buffer = 4096;
-  setsockopt(client.get(), SOL_SOCKET, SO_SNDBUF, &small_buffer, sizeof(small_buffer));
-  const std::string filler(4096, 'x');
-  size_t filled = 0;
-  for (;;) {
-    const ssize_t written = send(client.get(), filler.data(), filler.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
-    if (written > 0) {
-      filled += static_cast<size_t>(written);
-      continue;
-    }
-    assert(written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
-    break;
+  assert(setsockopt(client.get(), SOL_SOCKET, SO_SNDBUF, &small_buffer, sizeof(small_buffer)) == 0);
+  const std::string data(65536, 'x');
+  const bool partial = state == BlockedWrite::kPartial;
+  if (!partial) {
+    while (send(client.get(), data.data(), data.size(), MSG_NOSIGNAL | MSG_DONTWAIT) > 0) {}
+    assert(errno == EAGAIN || errno == EWOULDBLOCK);
   }
   ScriptedPacer pacer;
+  const int64_t end = kStart + hand_off::kGraceMilliseconds;
   pacer.on_poll = [&] {
+    assert(pacer.polls == 1);
     char drain[4096];
-    while (filled > 0) {
-      const ssize_t read_bytes = recv(peer.get(), drain, std::min(sizeof(drain), filled), MSG_DONTWAIT);
-      assert(read_bytes > 0);
-      filled -= static_cast<size_t>(read_bytes);
+    size_t drained = 0;
+    for (;;) {
+      const ssize_t count = recv(peer.get(), drain, sizeof(drain), MSG_DONTWAIT);
+      if (count < 0) break;
+      assert(count > 0);
+      drained += static_cast<size_t>(count);
     }
-    pacer.now += hand_off::kWaitMilliseconds;
+    assert(errno == EAGAIN || errno == EWOULDBLOCK);
+    assert(drained > 0 && drained < data.size());
+    pacer.now = end;
+    if (state == BlockedWrite::kPollError) pacer.poll_error = EIO;
   };
-  const hand_off::Sent waited = hand_off::SendUrls(client.get(), {"https://a/"}, pacer, kStart + hand_off::kWaitMilliseconds);
-  assert(waited.opened == 0);
-  assert(waited.problem == "it didn't take the links within 15 seconds");
-  assert(pacer.polls == 1);
+  hand_off::Graced graced;
+  const std::string request = partial ? data : hand_off::OpenUrlRequest(1, "https://a/");
+  assert(!hand_off::AskFirst(graced, std::move(client), request, pacer, end));
+  assert(pacer.polls == 1 && !graced.first_sent);
   char trailing = 0;
-  assert(recv(peer.get(), &trailing, 1, MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
-
-  const std::string boundary = Made(directory + "/grace-boundary");
-  hand_off::Descriptor engine = HoldExclusive(boundary + "/ardia-engine.lock", Mine());
-  ScriptedPacer grace_pacer;
-  std::optional<Server> grace_server;
-  grace_pacer.on_sleep = [&] {
-    if (grace_pacer.sleeps == hand_off::kGraceMilliseconds / hand_off::kGraceRetryMilliseconds) {
-      grace_server.emplace(boundary + "/ArdiaControl.sock", 8);
-      grace_server->answer = Opens;
+  const ssize_t count = recv(peer.get(), &trailing, 1, MSG_DONTWAIT);
+  if (state == BlockedWrite::kUnsent) {
+    assert(count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+    assert(graced.live.valid() && graced.unanswered.empty());
+  } else {
+    assert(count == 0 && !graced.live.valid());
+    if (partial) {
+      assert(graced.unanswered == "it didn't take the links within 3 seconds");
+    } else {
+      assert(StartsWith(graced.unanswered, "it couldn't wait for the control socket"));
     }
-  };
-  grace_pacer.on_poll = [&] {
-    if (grace_server) grace_server->Pump();
-  };
-  hand_off::EngineLock grace_lock;
-  assert(hand_off::ClaimEngine(boundary, &grace_lock).verdict == hand_off::Verdict::kContinue);
-  int grace_releases = 0;
-  const hand_off::Outcome grace_outcome = hand_off::HandOffAfterSingleton(
-      LaunchFor(boundary, {"https://a/"}), grace_pacer, &grace_lock, [&] { ++grace_releases; });
-  assert(grace_outcome.verdict == hand_off::Verdict::kHandedOff);
-  assert(grace_outcome.err.empty());
-  assert(grace_releases == 1);
-  assert((grace_server->lines == Strings{hand_off::OpenUrlRequest(1, "https://a/")}));
+  }
 }
 
-void Late(const std::string& directory) {
+constexpr int kGraceSleeps = static_cast<int>(hand_off::kGraceMilliseconds / hand_off::kGraceRetryMilliseconds);
+
+void Late(const std::string& directory, int appear) {
   hand_off::Descriptor engine = HoldExclusive(directory + "/ardia-engine.lock", Mine());
   ScriptedPacer pacer;
   std::optional<Server> server;
   pacer.on_sleep = [&] {
-    if (pacer.sleeps == 7) {
+    if (pacer.sleeps == appear) {
       server.emplace(directory + "/ArdiaControl.sock", 8);
       server->answer = Opens;
     }
@@ -955,12 +949,17 @@ void Late(const std::string& directory) {
   hand_off::EngineLock lock;
   assert(hand_off::ClaimEngine(directory, &lock).verdict == hand_off::Verdict::kContinue);
   int releases = 0;
-  const hand_off::Outcome outcome =
-      hand_off::HandOffAfterSingleton(LaunchFor(directory, {"https://a/"}), pacer, &lock, [&] { ++releases; });
+  const hand_off::Outcome outcome = hand_off::HandOffAfterSingleton(
+      LaunchFor(directory, {"https://a/"}), pacer, &lock, [&] {
+        ++releases;
+        assert(server);
+        server->Pump();
+        assert(server->lines.empty() == (appear == kGraceSleeps));
+      });
   assert(outcome.verdict == hand_off::Verdict::kHandedOff);
   assert(releases == 1);
-  assert(pacer.sleeps == 7);
-  assert(server->lines.size() == 1);
+  assert(pacer.sleeps == appear);
+  assert((server->lines == Strings{hand_off::OpenUrlRequest(1, "https://a/")}));
 }
 
 void NeverBound(const std::string& directory) {
@@ -975,8 +974,6 @@ void NeverBound(const std::string& directory) {
   assert(pacer.sleeps == hand_off::kGraceMilliseconds / hand_off::kGraceRetryMilliseconds +
                              hand_off::kWaitMilliseconds / hand_off::kRetryMilliseconds);
 }
-
-constexpr int kGraceSleeps = static_cast<int>(hand_off::kGraceMilliseconds / hand_off::kGraceRetryMilliseconds);
 
 void Restart(const std::string& directory) {
   const std::string path = directory + "/ardia-engine.lock";
@@ -2560,8 +2557,14 @@ int main(int argc, char** argv) {
     Fragments(directory, 3000, true);
   } else if (scenario == "second-link-deadline") {
     SecondLinkDeadline(directory);
+  } else if (scenario == "resumed-write") {
+    ResumedWrite(BlockedWrite::kUnsent);
+    ResumedWrite(BlockedWrite::kPartial);
+    ResumedWrite(BlockedWrite::kPollError);
+  } else if (scenario == "grace-boundary") {
+    Late(directory, kGraceSleeps);
   } else if (scenario == "late") {
-    Late(directory);
+    Late(directory, 7);
   } else if (scenario == "never-bound") {
     NeverBound(directory);
   } else if (scenario == "released") {
