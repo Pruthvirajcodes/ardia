@@ -808,11 +808,12 @@ impl AppCoordinator {
         let mut windows: HashSet<_> = bridge.windows.iter().map(|(_, id)| *id).collect();
         windows.extend(bridge.closing_windows.keys());
         drop(bridge);
-        windows.into_iter().all(|w| {
-            engine
-                .tabs_for_profile(w, profile)
-                .is_ok_and(|t| t.is_empty())
-        })
+        windows
+            .into_iter()
+            .all(|w| match engine.tabs_for_profile(w, profile) {
+                Ok(tabs) => tabs.is_empty(),
+                Err(problem) => matches!(problem, EngineError::UnknownWindow(_)),
+            })
     }
 
     fn can_release_unused_profile(
@@ -1719,19 +1720,64 @@ mod tests {
             "closing window with no remaining tabs for the profile allows release"
         );
 
-        h.world.engine.close_window(engine_window).unwrap();
+        h.world.engine.fail_tab_listing(engine_window, true);
         assert!(
             !h.app()
                 .no_profile_tabs_in_tracked_windows(profile, h.world.engine.as_ref()),
-            "unconfirmed closing window whose tabs can no longer be queried keeps the guard"
+            "a window the engine can't list keeps the profile"
         );
+    }
 
-        h.app().bridge.lock().closing_windows.remove(&engine_window);
-        assert!(
-            h.app()
-                .no_profile_tabs_in_tracked_windows(profile, h.world.engine.as_ref()),
-            "confirmed window close clears the guard"
-        );
+    #[test]
+    fn a_lost_close_report_never_keeps_an_unused_profile_or_releases_a_used_one() {
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            Close,
+            LoseEvents,
+            Resync,
+            Sweep,
+        }
+        use Step::*;
+        for order in 0..64 {
+            let h = Harness::new(1);
+            let work = h.create_profile("Work");
+            let tab = &h.world.hidden[0];
+            h.move_tab(tab, &work);
+            let profile = h.ep(&work).unwrap();
+            let page = h.et(tab).unwrap();
+            h.world
+                .engine
+                .set_idle_unload_error(Some(EngineError::Unsupported("idle unload")));
+            h.app().unbind_tab(tab);
+            let window = {
+                let mut bridge = h.app().bridge.lock();
+                let window = *bridge.windows.by_left(&h.window).unwrap();
+                bridge.windows.remove_left(&h.window);
+                bridge
+                    .closing_windows
+                    .insert(window, crate::counted::token());
+                window
+            };
+            let mut open = true;
+            let steps = [order % 4, order / 4 % 4, order / 16]
+                .map(|step| [Close, LoseEvents, Resync, Sweep][step]);
+            for step in steps.into_iter().chain([Close, LoseEvents, Resync, Sweep]) {
+                match step {
+                    Close if open => {
+                        h.world.engine.close_now(page).unwrap();
+                        h.world.engine.close_window(window).unwrap();
+                        open = false;
+                    }
+                    Close => {}
+                    LoseEvents => drop(h.app().feed.take()),
+                    Resync => h.app().resync(),
+                    Sweep => h.release_unused(),
+                }
+                assert!(!open || h.ep(&work) == Some(profile), "{steps:?}");
+                assert!(!open || h.alive(profile), "{steps:?}");
+            }
+            assert_eq!(h.ep(&work), None, "{steps:?}");
+        }
     }
 
     #[test]
