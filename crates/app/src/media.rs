@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use engine::{BrowserEngine, EngineEvent, EngineTabId, PageMessage, PipKind, TabCommand, TabInfo};
+use engine::{BrowserEngine, EngineEvent, EngineTabId, PageMessage, PipKind, TabCommand};
 use state::actions::{Action, PageUpdate};
 use state::model::PageKind;
 use state::tabs::Tab;
@@ -401,16 +401,7 @@ impl AppCoordinator {
         self.clear_page_media(tab);
     }
 
-    pub(crate) fn resume_media_after_discard_tab(&self, tab: &TabId, engine_tab: EngineTabId) {
-        if let Some(info) = self.engine().and_then(|e| e.tab_info(engine_tab).ok()) {
-            self.resume_media_after_discard(tab, &info);
-        }
-    }
-
-    pub(crate) fn resume_media_after_discard(&self, tab: &TabId, info: &TabInfo) -> bool {
-        if info.closed || info.discarded {
-            return false;
-        }
+    pub(crate) fn resume_media_after_discard(&self, tab: &TabId) -> bool {
         let mut bridge = self.bridge.lock();
         let woke = bridge.clear_applied_sleep(tab);
         let waiting = bridge.media.waiting_for_wake.remove(tab);

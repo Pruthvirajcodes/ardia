@@ -3404,7 +3404,9 @@ impl AppCoordinator {
             let Ok(info) = engine.tab_info(live) else {
                 continue;
             };
-            if !self.resume_media_after_discard(&tab, &info)
+            if info.closed
+                || info.discarded
+                || !self.resume_media_after_discard(&tab)
                 || self.engine_media_tab(live).is_none()
             {
                 continue;
