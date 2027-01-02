@@ -213,36 +213,3 @@ struct RenderProcessHost {
   static Iterator AllHostsIterator() { return {}; }
 };
 }
-
-struct WebDatabase {
-  WebDatabase* GetSQLConnection() { return this; }
-  void TrimMemory() {}
-};
-namespace autofill {
-struct AutofillWebDataBackend {
-  WebDatabase* GetDatabase() { return nullptr; }
-};
-}
-struct Profile {
-  bool IsRegularProfile() { return true; }
-  bool ShutdownStarted() { return false; }
-};
-struct ProfileManager {
-  std::vector<Profile*> GetLoadedProfiles() { return {}; }
-};
-enum class ServiceAccessType { IMPLICIT_ACCESS };
-struct WebDataServiceFactory {
-  static WebDataServiceFactory* GetForProfileIfExists(Profile*,
-                                                      ServiceAccessType) {
-    return nullptr;
-  }
-  WebDataServiceFactory* GetProfileAutofillWebData() { return nullptr; }
-  WebDataServiceFactory* GetAccountAutofillWebData() { return nullptr; }
-  void GetAutofillBackend(void (*)(autofill::AutofillWebDataBackend*)) {}
-};
-struct BrowserProcess {
-  bool shutting_down = false;
-  bool IsShuttingDown() { return shutting_down; }
-  ProfileManager* profile_manager() { return nullptr; }
-};
-inline BrowserProcess* g_browser_process = nullptr;

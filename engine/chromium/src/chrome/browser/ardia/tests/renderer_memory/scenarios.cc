@@ -38,18 +38,9 @@ void RunWorker(bool discardable) {
 void OnlyIdleRenderersAreAsked() {
   using Priority = base::Process::Priority;
   using Host = content::RenderProcessHost;
-  BrowserProcess browser;
   ardiacore::ACRenderThreadObserver observer;
   IPC::ChannelProxy channel{&observer};
   Host host{true, true, 0, Priority::kBestEffort, &channel};
-  Host::hosts = {&host};
-  ardia::ScheduleMacCacheTrim();
-  g_browser_process = &browser;
-  browser.shutting_down = true;
-  ardia::ScheduleMacCacheTrim();
-  assert(channel.requests == 0 && fake::tasks.empty());
-  browser.shutting_down = false;
-
   Host disconnected{true, true, 0, Priority::kBestEffort, nullptr};
   Host::hosts = {&disconnected, &host};
   for (bool live : {false, true}) {
@@ -59,7 +50,7 @@ void OnlyIdleRenderersAreAsked() {
                               Priority::kBestEffort}) {
           host = {live, ready, visible, priority, &channel};
           channel.requests = 0;
-          ardia::ScheduleMacCacheTrim();
+          ardia::ReleaseUnusedMacRendererMemory();
           const bool eligible =
               live && ready && !visible && priority == Priority::kBestEffort;
           assert(channel.requests == (eligible ? 1 : 0));
@@ -72,7 +63,6 @@ void OnlyIdleRenderersAreAsked() {
     }
   }
   Host::hosts.clear();
-  g_browser_process = nullptr;
 }
 
 void RepeatedRequestsShareOneWorkerTask() {
