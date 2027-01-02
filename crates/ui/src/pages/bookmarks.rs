@@ -37,9 +37,9 @@ use crate::primitives::controls::{IconButton, PushButton};
 use crate::primitives::cover_probe::CoverProbe;
 use crate::primitives::favicon::render_favicon;
 use crate::primitives::icons::Icon;
-use crate::primitives::list;
 use crate::primitives::text_input::TextInput;
 use crate::primitives::virtual_list::{self, VirtualItem, band, outside_band, virtual_list};
+use crate::primitives::{focus_reveal, list};
 use crate::window::chrome::Chrome;
 
 pub const MENU_WIDTH: f32 = 240.0;
@@ -862,7 +862,7 @@ fn folder_tree(
         .flex_none()
         .h_full()
         .overflow_y_scroll()
-        .track_scroll(&scroll)
+        .map(|v| focus_reveal::follows_tab(v, &scroll, px(space::XS), px(space::XS)))
         .py(px(space::XS))
         .child(
             virtual_list(key, &scroll)
@@ -1218,13 +1218,10 @@ fn list_card(
 }
 
 fn rows_view(ctx: &PageCtx, tree: &BookmarkTree, view: &ListView) -> AnyElement {
-    let listing = view.listing;
-    let state = view.state;
-    let listed = &listing.ids;
+    let (listing, state) = (view.listing, view.state);
+    let (listed, width) = (&listing.ids, state.list_width);
     let count = listed.len();
-    let width = state.list_width;
-    let keys = ctx.clone();
-    let key_list = Rc::clone(listed);
+    let (keys, key_list, list_focus) = (ctx.clone(), Rc::clone(listed), state.focus.clone());
     let key = format!("bookmarks-rows:{}", ctx.tab);
     let scroll = virtual_list::owned_scroll_handle(key.clone(), ctx.window.as_str());
     div()
@@ -1235,7 +1232,10 @@ fn rows_view(ctx: &PageCtx, tree: &BookmarkTree, view: &ListView) -> AnyElement 
         .size_full()
         .track_focus(&state.focus)
         .child(measure_width(&keys.ui))
-        .on_key_down(move |event, _, cx| {
+        .on_key_down(move |event, window, cx| {
+            if focus_reveal::tab_from(&list_focus, event, window, cx) {
+                return;
+            }
             let key = event.keystroke.key.as_str();
             let command = crate::keybindings::primary_held(&event.keystroke.modifiers);
             if key == "backspace" || key == "delete" {
@@ -1254,7 +1254,7 @@ fn rows_view(ctx: &PageCtx, tree: &BookmarkTree, view: &ListView) -> AnyElement 
                 .id("bookmark-rows")
                 .size_full()
                 .overflow_y_scroll()
-                .track_scroll(&scroll)
+                .map(|v| focus_reveal::follows_tab(v, &scroll, px(space::S), px(space::S)))
                 .p(px(space::S))
                 .child(
                     virtual_list(key.clone(), &scroll)

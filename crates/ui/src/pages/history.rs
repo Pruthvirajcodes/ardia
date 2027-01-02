@@ -663,7 +663,7 @@ fn history_list(ctx: &Ctx, state: &HistoryUi, display: f32) -> AnyElement {
     let rows = virtual_list(state.list_key.clone(), &state.scroll)
         .sections(sections.clone())
         .small_list_rows(0)
-        .overscan(ROW_HEIGHT)
+        .overscan(DAY_HEADER + ROW_HEIGHT)
         .keep(state.cursor_key())
         .render(|index, _| match sections.place(index) {
             Some(Place::Header(day)) => day_header(day, layout.day_label(day), &ctx.p),
@@ -680,7 +680,14 @@ fn history_list(ctx: &Ctx, state: &HistoryUi, display: f32) -> AnyElement {
         .track_focus(&state.list_focus)
         .size_full()
         .overflow_y_scroll()
-        .track_scroll(&state.scroll)
+        .map(|v| {
+            crate::primitives::focus_reveal::follows_tab(
+                v,
+                &state.scroll,
+                px(space::XS),
+                px(space::XS),
+            )
+        })
         .on_scroll(move |_, _, cx| {
             scrolled.update(cx, |ui, _| ui.last_scroll = Some(motion_clock::now()));
         })
@@ -690,7 +697,11 @@ fn history_list(ctx: &Ctx, state: &HistoryUi, display: f32) -> AnyElement {
         .into_any_element()
 }
 
-fn list_key(ctx: &Ctx, event: &KeyDownEvent, _: &mut Window, cx: &mut App) {
+fn list_key(ctx: &Ctx, event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
+    let focus = ctx.ui.read(cx).list_focus.clone();
+    if crate::primitives::focus_reveal::tab_from(&focus, event, window, cx) {
+        return;
+    }
     let key = event.keystroke.key.as_str();
     let modifiers = event.keystroke.modifiers;
     match key {

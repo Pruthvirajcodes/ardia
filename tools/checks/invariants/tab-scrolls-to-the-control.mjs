@@ -7,10 +7,20 @@ const helper = `${ui}/primitives/focus_reveal.rs`;
 const elsewhere = [
   `${ui}/alert/prompt.rs`,
   `${ui}/onboarding/mod.rs`,
+];
+const tabUsers = [
+  `${ui}/settings/mod.rs`,
+  `${ui}/primitives/sheets.rs`,
+  `${ui}/import/sources.rs`,
   `${ui}/window/browser_window.rs`,
 ];
-const tabUsers = [`${ui}/settings/mod.rs`, `${ui}/primitives/sheets.rs`, `${ui}/import/sources.rs`];
-const scrollUsers = [`${ui}/settings/slots.rs`, `${ui}/report/sheet.rs`];
+const scrollUsers = [
+  `${ui}/settings/slots.rs`,
+  `${ui}/report/sheet.rs`,
+  `${ui}/pages/bookmarks.rs`,
+  `${ui}/pages/history.rs`,
+  `${ui}/pages/downloads.rs`,
+];
 const files = rust(ui).filter((path) => !path.includes("/tests/") && !path.endsWith("_tests.rs"));
 
 function checkTabScrolls(source, paths = files) {
@@ -32,13 +42,13 @@ function checkTabScrolls(source, paths = files) {
   );
 }
 
-test("Tab in Settings, sheets and Import scrolls to the control it lands on", () => {
+test("Tab in Settings, sheets, Import and browser pages scrolls to the control it lands on", () => {
   checkTabScrolls(read);
   const synthetic = {
     [helper]: "fn tab() { window.focus_next(cx); }",
     [`${ui}/alert/prompt.rs`]: "fn k() { window.focus_next_in(&f, cx); }",
     [`${ui}/onboarding/mod.rs`]: "fn k() { window.focus_prev_in(&f, cx); }",
-    [`${ui}/window/browser_window.rs`]: "fn k() { window.focus_next(cx); }",
+    [`${ui}/window/browser_window.rs`]: "fn k() { focus_reveal::tab(None, back, window, cx); }",
     [`${ui}/settings/mod.rs`]: "fn k() { focus_reveal::tab(None, back, window, cx); }",
     [`${ui}/primitives/sheets.rs`]:
       "fn sheet_keys() { focus_reveal::tab(Some(&s), back, window, cx); }\npub fn window_scroll_body() { focus_reveal::follows_tab(v, s, t, b); }",
@@ -46,12 +56,16 @@ test("Tab in Settings, sheets and Import scrolls to the control it lands on", ()
     [`${ui}/import/mod.rs`]: "fn r() { window_scroll_body(id, pad, &self.scroll, bg, hc, window, body); }",
     [`${ui}/settings/slots.rs`]: "fn r() { focus_reveal::follows_tab(v, s, t, b); }",
     [`${ui}/report/sheet.rs`]: "fn r() { focus_reveal::follows_tab(v, s, t, b); }",
+    [`${ui}/pages/bookmarks.rs`]: "fn r() { focus_reveal::follows_tab(v, s, t, b); }",
+    [`${ui}/pages/history.rs`]: "fn r() { focus_reveal::follows_tab(v, s, t, b); }",
+    [`${ui}/pages/downloads.rs`]: "fn r() { focus_reveal::follows_tab(v, s, t, b); }",
     [`${ui}/primitives/controls/buttons/keyboard.rs`]: "fn r() { focus_reveal::probe(); }",
   };
   const fixturePaths = Object.keys(synthetic);
   const fromFixture = (override = {}) => (path) => override[path] ?? synthetic[path];
   checkTabScrolls(fromFixture(), fixturePaths);
   for (const [label, override] of [
+    ["raw focus_next in browser_window.rs", { [`${ui}/window/browser_window.rs`]: "fn k() { window.focus_next(cx); }" }],
     ["raw focus_next in import/sources.rs", { [`${ui}/import/sources.rs`]: "fn k() { window.focus_next(cx); }" }],
     ["raw focus_prev in import/sources.rs", { [`${ui}/import/sources.rs`]: "fn k() { window.focus_prev(cx); }" }],
     [
@@ -66,6 +80,9 @@ test("Tab in Settings, sheets and Import scrolls to the control it lands on", ()
     ["raw focus_next_in in primitives/sheets.rs", { [`${ui}/primitives/sheets.rs`]: "fn sheet_keys() { window.focus_next_in(&s, cx); }\npub fn window_scroll_body() { focus_reveal::follows_tab(v, s, t, b); }" }],
     ["missing follows_tab in settings/slots.rs", { [`${ui}/settings/slots.rs`]: "fn r() { div().track_scroll(s); }" }],
     ["missing follows_tab in report/sheet.rs", { [`${ui}/report/sheet.rs`]: "fn r() { div().track_scroll(s); }" }],
+    ["missing follows_tab in pages/bookmarks.rs", { [`${ui}/pages/bookmarks.rs`]: "fn r() { div().track_scroll(s); }" }],
+    ["missing follows_tab in pages/history.rs", { [`${ui}/pages/history.rs`]: "fn r() { div().track_scroll(s); }" }],
+    ["missing follows_tab in pages/downloads.rs", { [`${ui}/pages/downloads.rs`]: "fn r() { div().track_scroll(s); }" }],
     ["missing probe in keyboard.rs", { [`${ui}/primitives/controls/buttons/keyboard.rs`]: "fn r() { div(); }" }],
   ]) {
     assert.throws(() => checkTabScrolls(fromFixture(override), fixturePaths), assert.AssertionError, label);

@@ -227,3 +227,166 @@ fn tab_keeps_every_import_control_between_the_scroll_edges(cx: &mut TestAppConte
         "Tab reached and revealed the last import checkbox"
     );
 }
+
+fn check_page_tab_scroll(
+    cx: &mut TestAppContext,
+    browser: &Browser,
+    list_selector: &'static str,
+    scroll_key: String,
+    presses: usize,
+) {
+    let window: AnyWindowHandle = browser.handle.into();
+    let scroll = crate::primitives::virtual_list::scroll_handle(scroll_key);
+    let mut scrolled_down = false;
+    let mut scrolled_up = false;
+    let mut inside_hits = 0usize;
+    for key in ["tab", "shift-tab"] {
+        let start = scroll.offset().y;
+        for press in 0..presses {
+            cx.simulate_keystrokes(window, key);
+            let list = shown(cx, window, list_selector).expect("the page list is drawn");
+            let Some(ring) = shown(cx, window, "focus-ring") else {
+                continue;
+            };
+            let control = ring.dilate(px(-FOCUS_RING_WIDTH));
+            let in_list_x = control.left() >= list.left() && control.right() <= list.right();
+            let below_header = control.top() >= list.top() - px(1.0);
+            if in_list_x && below_header {
+                inside_hits += 1;
+                assert!(
+                    control.top() >= list.top() && control.bottom() <= list.bottom(),
+                    "{list_selector}: {key} {press} left {control:?} outside {list:?}"
+                );
+            }
+            let now = scroll.offset().y;
+            if key == "tab" && now < start {
+                scrolled_down = true;
+            }
+            if key == "shift-tab" && now > start {
+                scrolled_up = true;
+            }
+        }
+    }
+    assert!(inside_hits > 0, "{list_selector}: Tab entered the list");
+    assert!(
+        scrolled_down,
+        "{list_selector}: Tab scrolled below-the-fold controls into view (hits={inside_hits}, bounds={:?}, max={:?}, offset={:?})",
+        scroll.bounds(),
+        scroll.max_offset(),
+        scroll.offset()
+    );
+    assert!(
+        scrolled_up,
+        "{list_selector}: Shift+Tab scrolled controls back into view"
+    );
+}
+
+#[gpui::test]
+fn tab_keeps_below_the_fold_bookmarks_controls_in_view(cx: &mut TestAppContext) {
+    let _linux = super::support::DrawnPlatform::on(cx, state::platform::Platform::Linux);
+    let browser = Browser::open(cx);
+    let window: AnyWindowHandle = browser.handle.into();
+    resize(cx, window, 900.0, SHORT);
+    let profile = super::support::active_profile(&browser);
+    let store = browser.host.store();
+    for ix in 0..45 {
+        crate::pages::bookmarks::edits::add_url_to_bar(
+            store,
+            &profile,
+            &format!("Item {ix}"),
+            &format!("https://item-{ix}.example/"),
+        )
+        .unwrap();
+    }
+    browser.new_tab(cx, "ardia://bookmarks");
+    browser.click(cx, "bookmark-row:Item 0");
+    let select_all = if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    };
+    browser.keys(cx, select_all);
+    check_page_tab_scroll(
+        cx,
+        &browser,
+        "bookmarks-list",
+        format!("bookmarks-rows:{}", browser.active()),
+        30,
+    );
+}
+
+#[gpui::test]
+fn tab_keeps_below_the_fold_history_controls_in_view(cx: &mut TestAppContext) {
+    let _linux = super::support::DrawnPlatform::on(cx, state::platform::Platform::Linux);
+    let browser = Browser::open(cx);
+    let window: AnyWindowHandle = browser.handle.into();
+    resize(cx, window, 900.0, SHORT);
+    let profile = super::support::active_profile(&browser);
+    for ix in 0..45 {
+        browser.act(
+            cx,
+            state::Action::RecordVisit {
+                profile: profile.clone(),
+                url: format!("https://page-{ix}.example/"),
+                title: format!("Page {ix}"),
+                favicon: None,
+            },
+        );
+    }
+    browser.open_history_by_keyboard(cx);
+    browser.redraw(cx);
+    let first = browser.drawn(cx, "history-link-0");
+    let mut visual = browser.visual(cx);
+    visual.simulate_mouse_move(first.center(), None, gpui::Modifiers::none());
+    visual.run_until_parked();
+    browser.click(cx, "history-check-0");
+    check_page_tab_scroll(
+        cx,
+        &browser,
+        "history-list",
+        format!("history-page:{}", browser.active()),
+        30,
+    );
+}
+
+#[gpui::test]
+fn tab_keeps_below_the_fold_downloads_controls_in_view(cx: &mut TestAppContext) {
+    let _linux = super::support::DrawnPlatform::on(cx, state::platform::Platform::Linux);
+    let browser = Browser::open(cx);
+    let window: AnyWindowHandle = browser.handle.into();
+    resize(cx, window, 900.0, SHORT);
+    for ix in 0..25 {
+        browser.upsert_download(
+            cx,
+            state::downloads::Download {
+                id: state::DownloadId::new(format!("item-{ix}")),
+                url: format!("https://files.example/{ix}.zip"),
+                filename: format!("archive-{ix}.zip"),
+                path: format!("/tmp/nonexistent-archive-{ix}.zip"),
+                state: state::downloads::DownloadState::Downloading,
+                failure_reason: None,
+                paused: false,
+                dangerous: None,
+                received: 40.0,
+                total: 100.0,
+                speed: 0.0,
+                mime_type: "application/zip".into(),
+                profile: None,
+                off_the_record: None,
+                staging: None,
+                start_time: Some(1_000.0 + ix as f64),
+                file: None,
+                tab: None,
+                extra: Default::default(),
+            },
+        );
+    }
+    browser.new_tab(cx, "ardia://downloads");
+    check_page_tab_scroll(
+        cx,
+        &browser,
+        "downloads-list",
+        format!("downloads-page:{}:{}", browser.window, browser.active()),
+        80,
+    );
+}

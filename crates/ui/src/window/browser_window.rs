@@ -1441,11 +1441,7 @@ impl BrowserWindowView {
         if on_root_or_stop && crate::sidebar::app_menu::shown_on(crate::platform::current(cx)) {
             cx.stop_propagation();
             telemetry::counts::count("chrome_tab_moves");
-            if back {
-                window.focus_prev(cx);
-            } else {
-                window.focus_next(cx);
-            }
+            crate::primitives::focus_reveal::tab(None, back, window, cx);
             if self.toast_focus.focused(window).is_some() {
                 window.focus(&self.focus, cx);
                 self.toast_focus

@@ -41,6 +41,25 @@ pub(crate) fn tab(scope: Option<&FocusHandle>, back: bool, window: &mut Window, 
     SOUGHT.replace(landed.map(|focus| (here, focus.downgrade())));
 }
 
+pub(crate) fn tab_from(
+    focus: &FocusHandle,
+    event: &gpui::KeyDownEvent,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let Some(back) = crate::popovers::toast::plain_tab(event) else {
+        return false;
+    };
+    if !crate::sidebar::app_menu::shown_on(crate::platform::current(cx))
+        || !focus.is_focused(window)
+    {
+        return false;
+    }
+    cx.stop_propagation();
+    tab(None, back, window, cx);
+    true
+}
+
 pub(crate) fn probe() -> impl IntoElement {
     canvas(found, |_, _, _, _| {}).absolute().inset_0()
 }

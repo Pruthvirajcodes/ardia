@@ -24,7 +24,7 @@ pub fn search_field(
     let style = InputStyle::palette(p);
     let initial = initial.to_owned();
     window.use_keyed_state(ElementId::Name(key.into()), cx, move |_, cx| {
-        let mut input = TextInput::new(placeholder, cx);
+        let mut input = TextInput::new(placeholder, cx).tab_to_next();
         input.set_style(style, cx);
         if !initial.is_empty() {
             input.set_text(initial, false, cx);

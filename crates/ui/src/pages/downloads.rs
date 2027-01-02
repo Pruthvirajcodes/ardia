@@ -494,7 +494,14 @@ impl RenderOnce for DownloadsPage {
                 .a11y_set_size(indices.len())
                 .size_full()
                 .overflow_y_scroll()
-                .track_scroll(&handle)
+                .map(|v| {
+                    crate::primitives::focus_reveal::follows_tab(
+                        v,
+                        &handle,
+                        px(theme::tokens::space::M),
+                        px(theme::tokens::space::M),
+                    )
+                })
                 .child(
                     div()
                         .w_full()

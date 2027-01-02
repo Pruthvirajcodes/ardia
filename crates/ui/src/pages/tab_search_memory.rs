@@ -108,7 +108,7 @@ pub(super) fn new_search_input<T: 'static>(
 ) -> Entity<TextInput> {
     let style = InputStyle::palette(p);
     cx.new(|cx| {
-        let mut input = TextInput::new(placeholder, cx);
+        let mut input = TextInput::new(placeholder, cx).tab_to_next();
         input.set_style(style, cx);
         if !initial.is_empty() {
             input.set_text(initial, false, cx);
